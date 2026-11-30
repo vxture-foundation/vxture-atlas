@@ -11,6 +11,7 @@ export default defineConfig({
       exclude: [
         "src/**/*.spec.ts",
         "src/**/*.fixtures.ts",
+        "src/**/*.fixture.ts",
         "src/main.ts",
         "src/generated/**",
       ],
