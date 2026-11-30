@@ -402,6 +402,7 @@ export interface ProviderParsePage {
 }
 
 export interface ProviderParseRequest {
+  maxTokens?:number;
   endpointUrl: string;
   apiKey: string;
   modelCode: string;
@@ -470,6 +471,7 @@ export type ProviderParseResponse =
  */
 export type ProviderParseResult = ProviderParseResponse & {
   usage?: Partial<TokenUsage>;
+  upstream?:UpstreamCallRecord;
 };
 
 // ── A3 rerank ───────────────────────────────────────────────────────────────

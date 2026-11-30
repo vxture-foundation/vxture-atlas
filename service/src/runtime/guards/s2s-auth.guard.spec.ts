@@ -13,7 +13,7 @@ import {
   type CryptoKey,
   type JWTVerifyGetKey,
 } from "jose";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it,vi,afterEach } from "vitest";
 
 import { verifyS2sToken } from "./s2s-auth.guard";
 
@@ -22,6 +22,7 @@ const AUDIENCE = "atlas";
 const KID = "test-key-1";
 
 describe("verifyS2sToken", () => {
+  afterEach(()=>vi.unstubAllEnvs());
   let privateKey: CryptoKey;
   let jwks: JWTVerifyGetKey;
 
@@ -46,6 +47,18 @@ describe("verifyS2sToken", () => {
       .setExpirationTime(opts.expiresIn ?? "5m")
       .sign(privateKey);
   }
+
+  it("keeps operations profiles disabled by default and disjoint from tenancy",async()=>{
+    const claims={act:{sub:"karda"},mode:"service",scope:"tool:atlas",profile:"cost-subject-v1",purpose:"product_operations",
+      execution_id:"11111111-1111-4111-8111-111111111111",cost_subject_id:"22222222-2222-4222-8222-222222222222",authz_ref:"33333333-3333-4333-8333-333333333333",environment:"stable",task_id:"task",call_id:"call"};
+    vi.stubEnv("OPERATIONS_EXECUTION_ENABLED","false");
+    await expect(verifyS2sToken(await sign(claims),{jwks,issuer:ISSUER,audience:AUDIENCE})).rejects.toThrow();
+    vi.stubEnv("OPERATIONS_EXECUTION_ENABLED","true");
+    const credential=await sign(claims);
+    expect(await verifyS2sToken(credential,{jwks,issuer:ISSUER,audience:AUDIENCE})).toMatchObject({callerProductCode:"karda",operations:{executionId:claims.execution_id,costSubjectId:claims.cost_subject_id,environment:"stable",executionToken:credential}});
+    for(const mixed of [{workspace_id:"tenant"},{sub:"opr_employee"},{realm:"workforce"},{userType:"operator"},{profile:"unknown"},{task_id:undefined},{call_id:undefined}])
+      await expect(verifyS2sToken(await sign({...claims,...mixed}),{jwks,issuer:ISSUER,audience:AUDIENCE})).rejects.toThrow();
+  });
 
   it("accepts a valid service-mode token", async () => {
     const token = await sign({

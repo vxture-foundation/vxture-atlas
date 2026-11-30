@@ -11,6 +11,7 @@ import {
   rateLimitKey,
 } from "./model-rate-limiter.service";
 import type { AiModelRecord, ApplicationType, ChatRequest } from "../types/runtime.types";
+import type {OperationsContext} from "../operations/operations.types";
 
 export const COMMERCE_SENTINEL_UUID = "00000000-0000-0000-0000-000000000000";
 
@@ -118,6 +119,7 @@ export class QuotaService {
     auth?: {
       workspaceId?: string | undefined;
       callerProductCode?: string | undefined;
+      operations?:OperationsContext;
     },
   ): Promise<void> {
     const applicationScope = resolveApplicationScope(request);
@@ -128,7 +130,7 @@ export class QuotaService {
       auth?.workspaceId,
       auth?.callerProductCode,
     );
-    await this.checkRateLimit(model, request.tenantId);
+    await this.checkRateLimit(model, request.tenantId,auth?.operations ? `cost-subject:${auth.operations.costSubjectId}` : undefined);
   }
 
   /**
@@ -160,7 +162,7 @@ export class QuotaService {
       applicationId: string;
       applicationType: ApplicationType;
     },
-    auth?: { callerProductCode?: string | undefined },
+    auth?: { callerProductCode?: string | undefined;operations?:OperationsContext },
   ): Promise<void> {
     if (auth?.callerProductCode) {
       const grants = await this.repository.listProductEndpointGrants(
@@ -199,7 +201,7 @@ export class QuotaService {
     // the error points at the one thing that did NOT change, and points away
     // from the thing that did. vxtpl lost real time to it (#198 §4). The
     // tenant axis was never their authorization path; say what is true.
-    if (auth?.callerProductCode && !isUuid(request.tenantId)) {
+    if (auth?.callerProductCode && (auth.operations || !isUuid(request.tenantId))) {
       metricsRegistry.recordGrantAuthorization("denied");
       throw new ModelRuntimeException(
         HttpStatus.FORBIDDEN,
@@ -253,6 +255,7 @@ export class QuotaService {
   private async checkRateLimit(
     model: AiModelRecord,
     tenantId: string,
+    operationsScope?:string,
   ): Promise<void> {
     const policy = await this.repository.findApplicablePolicy(
       model.id,
@@ -260,7 +263,7 @@ export class QuotaService {
     );
     if (!policy) return;
 
-    const key = rateLimitKey(model.id, tenantId);
+    const key = rateLimitKey(model.id, operationsScope ?? tenantId);
     try {
       this.rateLimiter.checkRpm(key, policy.rateLimitRpm);
       this.rateLimiter.acquireConcurrency(key, policy.maxConcurrent);

@@ -1,5 +1,7 @@
 import { endUserAttribution } from "./end-user-attribution";
-import { HttpStatus, Inject, Injectable, Logger } from "@nestjs/common";
+import { HttpStatus, Inject, Injectable, Logger,Optional } from "@nestjs/common";
+import {OperationsService} from "../operations/operations.service";
+import type {OperationsReservation} from "../operations/operations.types";
 
 import { costUnitForMetric } from "../reqlog/cost-unit";
 import { isUuid } from "../uuid";
@@ -212,6 +214,8 @@ export class ModelRuntimeService {
     private readonly circuitBreaker: ModelCircuitBreakerService,
     @Inject(ModelRateLimiterService)
     private readonly rateLimiter: ModelRateLimiterService,
+    @Optional() @Inject(OperationsService)
+    private readonly operations: OperationsService = new OperationsService(),
   ) {}
 
   private readonly resolveManagedKey = (
@@ -223,6 +227,7 @@ export class ModelRuntimeService {
     request: ChatRequest,
     auth?: S2sAuthContext,
   ): Promise<ChatResponse> {
+    request=this.operationsRequest(request,auth);
     const ctx = await this.beginChatRequest(request, auth, "model_runtime_request_start", false);
     const { routed, modelCode, requestId } = ctx;
 
@@ -247,14 +252,24 @@ export class ModelRuntimeService {
         );
 
         const startedAt = Date.now();
+        let operation:OperationsReservation|undefined;
+        let upstreamStarted=false;
+        let operationFinalized=false;
 
         try {
           const provider = this.router.resolve(model);
           const apiKey = await resolveApiKey({ resolveManagedKey: this.resolveManagedKey }, model, requestId);
+          const outputCap=this.operationsOutputCap(model,request,auth);
+          if(auth?.operations)operation=await this.operations.begin(auth.operations,model,requestId,fallbackAttempt,outputCap!);
           this.logAttempt(ctx, model, fallbackAttempt, "model_runtime_provider_start", "started");
+          upstreamStarted=true;
           const providerResponse = await provider.chat(
-            this.buildUpstreamRequest(model, request, apiKey, ctx.deadline),
+            this.buildUpstreamRequest(model, outputCap===undefined ? request : {...request,maxTokens:outputCap}, apiKey, ctx.deadline),
           );
+          if(operation) {
+            operationFinalized=true;
+            await this.operations.finish(operation,new Date(startedAt),"succeeded",providerResponse.usageReported===false ? undefined : providerResponse,providerResponse.upstream);
+          }
           const latencyMs = Date.now() - startedAt;
           this.circuitBreaker.recordSuccess(model.modelCode);
           upstreamHealth.recordSuccess(model.modelCode, model.provider);
@@ -316,6 +331,13 @@ export class ModelRuntimeService {
               : {}),
           };
         } catch (error) {
+          if(auth?.operations && (!upstreamStarted || operationFinalized))throw error;
+          if(operation) {
+            const measured=usageFromError(error);
+            const complete=measured && measured.promptTokens!==undefined && measured.completionTokens!==undefined && measured.totalTokens!==undefined
+              ? {...measured,promptTokens:measured.promptTokens,completionTokens:measured.completionTokens,totalTokens:measured.totalTokens} : undefined;
+            await this.operations.finish(operation,new Date(startedAt),"failed",complete,upstreamFromError(error));
+          }
           lastProviderError = preferReported(
             lastProviderError,
             await this.failCandidate(
@@ -331,7 +353,7 @@ export class ModelRuntimeService {
           // 无论这个 candidate 有没有配限流策略、有没有真的 acquire 过,
           // release 都是安全的空操作 - 见 ModelRateLimiterService.releaseConcurrency。
           this.rateLimiter.releaseConcurrency(
-            rateLimitKey(model.id, request.tenantId),
+            rateLimitKey(model.id,auth?.operations ? `cost-subject:${auth.operations.costSubjectId}` : request.tenantId),
           );
         }
       }
@@ -378,6 +400,7 @@ export class ModelRuntimeService {
     auth?: S2sAuthContext,
     signal?: AbortSignal,
   ): AsyncGenerator<StreamEvent> {
+    request=this.operationsRequest(request,auth);
     const ctx = await this.beginChatRequest(request, auth, "model_runtime_stream_start", true);
     const { routed, modelCode, requestId } = ctx;
 
@@ -441,15 +464,21 @@ export class ModelRuntimeService {
         // honest outcomes are completion or an explicit error frame.
         let yieldedThisAttempt = false;
         let upstreamErrorFrame = false;
+        let operation:OperationsReservation|undefined;
+        let upstreamStarted=false;
+        let operationFinalized=false;
 
         try {
           const provider = this.router.resolve(model);
           const apiKey = await resolveApiKey({ resolveManagedKey: this.resolveManagedKey }, model, requestId);
           this.logAttempt(ctx, model, fallbackAttempt, "model_runtime_provider_stream_start", "started");
+          const outputCap=this.operationsOutputCap(model,request,auth);
+          if(auth?.operations)operation=await this.operations.begin(auth.operations,model,requestId,fallbackAttempt,outputCap!);
+          upstreamStarted=true;
           for await (const event of provider.chatStream(
             this.buildUpstreamRequest(
               model,
-              request,
+              outputCap===undefined ? request : {...request,maxTokens:outputCap},
               apiKey,
               combineSignals(signal, ctx.deadline),
             ),
@@ -489,6 +518,10 @@ export class ModelRuntimeService {
             if (event.type === "done") {
               lastUpstream = event.upstream;
               lastFinishReason = event.finishReason;
+              if(operation) {
+                operationFinalized=true;
+                await this.operations.finish(operation,new Date(startedAt),"succeeded",event.usage,event.upstream);
+              }
             }
             if (event.type === "tool_call") toolCallsMade += 1;
             if (event.type === "text" && event.delta.trim() !== "") hasAnswerText = true;
@@ -622,6 +655,14 @@ export class ModelRuntimeService {
 
           return;
         } catch (error) {
+          if(auth?.operations && (!upstreamStarted || operationFinalized))throw error;
+          if(operation) {
+            const measured=usageFromError(error);
+            const complete=measured && measured.promptTokens!==undefined && measured.completionTokens!==undefined && measured.totalTokens!==undefined
+              ? {...measured,promptTokens:measured.promptTokens,completionTokens:measured.completionTokens,totalTokens:measured.totalTokens} : lastUsage;
+            operationFinalized=true;
+            await this.operations.finish(operation,new Date(startedAt),signal?.aborted ? "cancelled" : "failed",complete,upstreamFromError(error) ?? lastUpstream);
+          }
           // B6, checked BEFORE the client abort: the deadline also aborts the
           // same fetch, and it must be reported as the caller's budget running
           // out, not as the caller disconnecting.
@@ -705,8 +746,10 @@ export class ModelRuntimeService {
           // above the wrong statement until TD-049 moved it here.
           if (yieldedThisAttempt) break;
         } finally {
+          if(operation && upstreamStarted && !operationFinalized)
+            await this.operations.finish(operation,new Date(startedAt),"cancelled",lastUsage,lastUpstream);
           this.rateLimiter.releaseConcurrency(
-            rateLimitKey(model.id, request.tenantId),
+            rateLimitKey(model.id,auth?.operations ? `cost-subject:${auth.operations.costSubjectId}` : request.tenantId),
           );
         }
       }
@@ -804,10 +847,10 @@ export class ModelRuntimeService {
     }
   }
 
-  private validateChatRequest(request: ChatRequest): void {
+  private validateChatRequest(request: ChatRequest,operations=false): void {
     requireTaskId(request.taskId);
 
-    if (typeof request.tenantId !== "string" || !request.tenantId.trim()) {
+    if (!operations && (typeof request.tenantId !== "string" || !request.tenantId.trim())) {
       throw new ModelRuntimeException(
         HttpStatus.BAD_REQUEST,
         "TENANT_ID_REQUIRED",
@@ -824,7 +867,7 @@ export class ModelRuntimeService {
     // error's face - once a product grant stopped matching, the tenant axis
     // answered `400 INVALID_TENANT_ID`, pointing at the one thing that had not
     // changed.
-    if (!isUuid(request.tenantId)) {
+    if (!operations && !isUuid(request.tenantId)) {
       throw new ModelRuntimeException(
         HttpStatus.BAD_REQUEST,
         "INVALID_TENANT_ID",
@@ -1264,7 +1307,7 @@ export class ModelRuntimeService {
     // ones an operator is most likely to be asked about - they are what a
     // caller sees the moment an endpoint is deactivated.
     const routed = await countingRejections(auth, request.requestId, async () => {
-      this.validateChatRequest(request);
+      this.validateChatRequest(request,!!auth?.operations);
       return this.resolveRoute(request);
     });
     const modelCode = routed.modelCode;
@@ -1548,6 +1591,25 @@ export class ModelRuntimeService {
         : {}),
       ...(signal !== undefined ? { signal } : {}),
     };
+  }
+
+  // ============================================================================
+  // Cost subjects are never represented as tenants, including internal routing.
+  // ============================================================================
+  private operationsRequest(request:ChatRequest,auth:S2sAuthContext|undefined):ChatRequest {
+    if(!auth?.operations)return request;
+    if(request.tenantId || Object.hasOwn(request,"workspaceId") || Object.hasOwn(request,"orgId") ||
+      request.userId || request.taskProfile || !request.requestId?.trim())
+      throw new ModelRuntimeException(400,"NOT_ENTITLED","Operations calls require a bound requestId and cannot declare tenancy, users or tenant task profiles");
+    return {...request,tenantId:""};
+  }
+  private operationsOutputCap(model:AiModelRecord,request:ChatRequest,auth:S2sAuthContext|undefined):number|undefined {
+    if(!auth?.operations)return undefined;
+    const cap=model.maxOutputTokens;
+    if(!cap||!Number.isSafeInteger(cap)||cap<=0||
+      (request.maxTokens!==undefined && (!Number.isSafeInteger(request.maxTokens)||request.maxTokens<=0)))
+      throw new ModelRuntimeException(409,"NOT_ENTITLED","Operations output has no trustworthy token cap");
+    return Math.min(request.maxTokens ?? cap,cap);
   }
 
   private async recordAttemptFailure(

@@ -17,6 +17,7 @@
 import { endUserAttribution } from "./end-user-attribution";
 import { HttpStatus } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
+import {OperationsAdmissionError} from "../operations/operations.service";
 
 import { costUnitForMetric } from "../reqlog/cost-unit";
 
@@ -85,6 +86,7 @@ export interface S2sProviderRequestBase extends QuotaCheckRequest {
 }
 
 export interface GatedModel {
+  attemptIndex?:number;
   model: AiModelRecord;
   provider: IModelProvider;
   apiKey: string;
@@ -351,6 +353,12 @@ export function toGateRequest<T extends { tenantId?: string; workspaceId?: strin
   request: T,
   auth?: S2sAuthContext,
 ): T & { tenantId: string } {
+  if(auth?.operations) {
+    const fields=request as T&{requestId?:string;taskProfile?:string;userId?:string;orgId?:string};
+    if(fields.tenantId||fields.workspaceId||fields.orgId||fields.userId||fields.taskProfile||!fields.requestId)
+      throw new ModelRuntimeException(400,"NOT_ENTITLED","Operations requests cannot declare tenancy and require an execution-bound requestId");
+    return {...request,tenantId:""};
+  }
   const tenantId = auth?.tenantId ?? request.tenantId;
   if (!tenantId) {
     throw new ModelRuntimeException(
@@ -373,6 +381,10 @@ export function withWorkspaceFallback(
   request: { workspaceId?: string },
 ): S2sAuthContext | undefined {
   const bodyWorkspaceId = request.workspaceId?.trim();
+  if(auth?.operations) {
+    if(bodyWorkspaceId)throw new ModelRuntimeException(400,"NOT_ENTITLED","Operations requests cannot declare a workspace");
+    return auth;
+  }
   if (!auth || auth.workspaceId !== undefined || !bodyWorkspaceId) {
     return auth;
   }
@@ -437,10 +449,11 @@ export async function runWithS2sFailover<T>(
       continue;
     }
     try {
-      const served = await attempt(gated);
+      const served = await attempt({...gated,attemptIndex:index});
       upstreamHealth.recordSuccess(gated.model.modelCode, gated.model.provider);
       return served;
     } catch (error) {
+      if(error instanceof OperationsAdmissionError)throw error.failure;
       const normalised = toS2sProviderError(error, gated.model, gated.requestId);
       upstreamHealth.recordFailure(gated.model.modelCode, gated.model.provider, error, normalised.code);
       reported = preferReported(reported, normalised);
@@ -449,7 +462,7 @@ export async function runWithS2sFailover<T>(
       // The gate acquired a concurrency slot when a max_concurrent policy
       // matched; releasing without a prior acquire is a safe no-op.
       deps.rateLimiter.releaseConcurrency(
-        rateLimitKey(gated.model.id, request.tenantId),
+        rateLimitKey(gated.model.id,auth?.operations ? `cost-subject:${auth.operations.costSubjectId}` : request.tenantId),
       );
     }
   }
@@ -549,7 +562,7 @@ async function gateModel(
     return { model, provider, apiKey, requestId, routedEndpointCode };
   } catch (error) {
     deps.rateLimiter.releaseConcurrency(
-      rateLimitKey(model.id, request.tenantId),
+      rateLimitKey(model.id,auth?.operations ? `cost-subject:${auth.operations.costSubjectId}` : request.tenantId),
     );
     throw error;
   }

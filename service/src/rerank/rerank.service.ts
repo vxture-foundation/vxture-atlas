@@ -1,4 +1,5 @@
-import { HttpStatus, Inject, Injectable } from "@nestjs/common";
+import { OperationsService } from "../operations/operations.service";
+import { HttpStatus, Inject, Injectable, Optional } from "@nestjs/common";
 
 import { ModelRegistryService } from "../registry/model-registry.service";
 import { ModelRouterService } from "../router/model-router.service";
@@ -41,6 +42,7 @@ export class RerankService {
     private readonly entitlements: PlatformEntitlementClient,
     @Inject(ModelRateLimiterService)
     private readonly rateLimiter: ModelRateLimiterService,
+    @Optional() @Inject(OperationsService) private readonly operations:OperationsService=new OperationsService(),
   ) {}
 
   async rerank(
@@ -48,7 +50,7 @@ export class RerankService {
     auth?: S2sAuthContext,
   ): Promise<RerankResponse> {
     countingRejectionsSync(auth, request.requestId, () =>
-      this.validate(request),
+      this.validate(request,!!auth?.operations),
     );
 
     // Token claims first, body workspaceId as fallback; the gate keys grants
@@ -84,7 +86,7 @@ export class RerankService {
           metering: { entitlements: this.entitlements, metric: "atlas.rerank" },
         },
         async (meter) => {
-        const result = await gated.provider.rerank({
+        const call = () => gated.provider.rerank({
           endpointUrl: gated.model.endpointUrl,
           apiKey: gated.apiKey,
           modelCode: gated.model.modelCode,
@@ -92,6 +94,9 @@ export class RerankService {
           candidates: request.candidates,
           ...(gated.model.config != null ? { config: gated.model.config } : {}),
         });
+        const result=effectiveAuth?.operations
+          ? await this.operations.execute(effectiveAuth.operations,gated.model,gated.requestId,gated.attemptIndex??0,0,{...{rerank:request.candidates.length},inputMultiplier:request.candidates.length},true,call)
+          : await call();
 
         meter({
           amount: request.candidates.length,
@@ -104,7 +109,7 @@ export class RerankService {
     );
   }
 
-  private validate(request: RerankRequest): void {
+  private validate(request: RerankRequest,operations=false): void {
     requireTaskId(request.taskId);
 
     if (
@@ -119,7 +124,7 @@ export class RerankService {
       );
     }
 
-    if (typeof request.workspaceId !== "string" || !request.workspaceId.trim()) {
+    if (!operations && (typeof request.workspaceId !== "string" || !request.workspaceId.trim())) {
       throw new ModelRuntimeException(
         HttpStatus.BAD_REQUEST,
         "WORKSPACE_ID_REQUIRED",

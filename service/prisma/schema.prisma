@@ -636,3 +636,19 @@ model ProductGrantPolicyRevision {
   @@map("product_grant_policy_revision")
   @@schema("model")
 }
+
+// Durable facts never include execution credentials or prompts.
+model OperationsOutbox {
+  reservationId String @id @map("reservation_id") @db.Uuid
+  executionId String @map("execution_id") @db.Uuid
+  costSubjectId String @map("cost_subject_id") @db.Uuid
+  environment String @db.VarChar(16)
+  fact Json? @db.JsonB
+  deliveredAt DateTime? @map("delivered_at") @db.Timestamptz(6)
+  leaseUntil DateTime? @map("lease_until") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("operations_outbox")
+  @@schema("reqlog")
+}

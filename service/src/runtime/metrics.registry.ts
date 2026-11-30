@@ -14,6 +14,8 @@ import {
 
 type LabelDict = Record<string, string>;
 type MetricName =
+  | "operations_outbox_records"
+  | "operations_outbox_oldest_seconds"
   | "model_requests_total"
   | "model_request_errors_total"
   | "model_request_in_flight"
@@ -40,6 +42,8 @@ type MetricDefinition = {
 };
 
 const METRIC_DEFINITIONS: Record<MetricName, MetricDefinition> = {
+  operations_outbox_records:{type:"gauge",help:"Durable operations records requiring delivery or reconciliation.",labelNames:["state"]},
+  operations_outbox_oldest_seconds:{type:"gauge",help:"Age of the oldest unacknowledged operations intent.",labelNames:[]},
   model_requests_total: {
     type: "counter",
     help: "model_requests_total 模型平台运行时请求总数（按操作、状态、provider 聚合）",
@@ -249,6 +253,9 @@ export class MetricsRegistry {
     const counter = this.getCounter(name);
     counter.inc(this.getLabelsAsObject(name, labels), value);
     this.touchProvider(labels);
+  }
+  setGauge(name:MetricName,value:number,labels:LabelDict={}):void {
+    this.getGauge(name).set(this.getLabelsAsObject(name,labels),value);
   }
 
   /** See `model_grant_authorizations_total` - transitional migration signal. */

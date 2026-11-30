@@ -201,3 +201,7 @@ SELECT * FROM reqlog.ensure_partitions(12);
 GRANT SELECT, INSERT ON model.product_grant_policy, model.product_grant_policy_revision TO atlas_svc;
 REVOKE UPDATE, DELETE ON model.product_grant_policy, model.product_grant_policy_revision FROM atlas_svc;
 GRANT UPDATE (revision, rules, updated_by, updated_at) ON model.product_grant_policy TO atlas_svc;
+
+GRANT SELECT,INSERT ON reqlog.operations_outbox TO atlas_svc;
+REVOKE UPDATE,DELETE ON reqlog.operations_outbox FROM atlas_svc;
+GRANT UPDATE(fact,delivered_at,lease_until,updated_at) ON reqlog.operations_outbox TO atlas_svc;

@@ -1,4 +1,5 @@
-import { HttpStatus, Inject, Injectable } from "@nestjs/common";
+import { OperationsService } from "../operations/operations.service";
+import { HttpStatus, Inject, Injectable, Optional } from "@nestjs/common";
 
 import { ModelRegistryService } from "../registry/model-registry.service";
 import { ModelRouterService } from "../router/model-router.service";
@@ -18,7 +19,7 @@ import { RequestLogService } from "../reqlog/request-log.service";
 import { PlatformEntitlementClient } from "../platform/platform-entitlement.client";
 import { ModelRateLimiterService } from "../quota/model-rate-limiter.service";
 import type { S2sAuthContext } from "../runtime/guards/s2s-auth.guard";
-import type { ProviderParseResponse } from "../types/runtime.types";
+import type { ProviderParseResponse,ProviderParseResult } from "../types/runtime.types";
 import type { ParseRequest } from "./parse.types";
 
 const VALID_TASKS = new Set(["layout", "ocr", "table", "formula"]);
@@ -42,6 +43,7 @@ export class ParseService {
     private readonly entitlements: PlatformEntitlementClient,
     @Inject(ModelRateLimiterService)
     private readonly rateLimiter: ModelRateLimiterService,
+    @Optional() @Inject(OperationsService) private readonly operations:OperationsService=new OperationsService(),
   ) {}
 
   async parse(
@@ -49,7 +51,7 @@ export class ParseService {
     auth?: S2sAuthContext,
   ): Promise<ParseResponse> {
     countingRejectionsSync(auth, request.requestId, () =>
-      this.validate(request),
+      this.validate(request,!!auth?.operations),
     );
 
     // Token claims first, body workspaceId as fallback; the gate keys grants
@@ -85,7 +87,7 @@ export class ParseService {
           metering: { entitlements: this.entitlements, metric: "atlas.parse" },
         },
         async (meter) => {
-        const { usage, ...result } = await gated.provider.parseDocument({
+        const providerRequest={
           endpointUrl: gated.model.endpointUrl,
           apiKey: gated.apiKey,
           modelCode: gated.model.modelCode,
@@ -95,7 +97,10 @@ export class ParseService {
           ...(gated.model.providerConfig != null
             ? { providerConfig: gated.model.providerConfig }
             : {}),
-        });
+        };
+        const {usage,...result}=effectiveAuth?.operations
+          ? await this.parseOperations(gated,request,effectiveAuth,providerRequest)
+          : await gated.provider.parseDocument(providerRequest);
 
         meter({
           amount: request.pages.length,
@@ -109,7 +114,30 @@ export class ParseService {
     );
   }
 
-  private validate(request: ParseRequest): void {
+  // Each parse page is an actual supplier call and therefore its own attempt.
+  private async parseOperations(gated:GatedModel,request:ParseRequest,auth:S2sAuthContext,providerRequest:Parameters<GatedModel["provider"]["parseDocument"]>[0]):Promise<ProviderParseResult> {
+    const cap=gated.model.maxOutputTokens;
+    if(!cap||!Number.isSafeInteger(cap)||cap<=0||request.pages.length>256)
+      throw new ModelRuntimeException(409,"NOT_ENTITLED","Operations parse requires a finite output cap and at most 256 pages");
+    const results:ProviderParseResult[]=[];
+    for(const [index,page] of request.pages.entries()) {
+      const result=await this.operations.execute(auth.operations!,gated.model,gated.requestId,(gated.attemptIndex??0)*256+index,cap,{pages:1},false,
+        ()=>gated.provider.parseDocument({...providerRequest,pages:[page],maxTokens:cap}));
+      if(result.task!==request.task)throw new ModelRuntimeException(503,"PROVIDER_UNAVAILABLE","Supplier returned a different parse task");
+      results.push(result);
+    }
+    const usage=results.every(r=>r.usage?.promptTokens!==undefined&&r.usage.completionTokens!==undefined&&r.usage.totalTokens!==undefined)
+      ? {promptTokens:results.reduce((n,r)=>n+r.usage!.promptTokens!,0),completionTokens:results.reduce((n,r)=>n+r.usage!.completionTokens!,0),totalTokens:results.reduce((n,r)=>n+r.usage!.totalTokens!,0)} : undefined;
+    const extra=usage?{usage}:{};
+    switch(request.task) {
+      case "layout":return {task:"layout",pages:results.flatMap(r=>r.task==="layout"?r.pages:[]),...extra};
+      case "ocr":return {task:"ocr",pages:results.flatMap(r=>r.task==="ocr"?r.pages:[]),...extra};
+      case "table":return {task:"table",pages:results.flatMap(r=>r.task==="table"?r.pages:[]),...extra};
+      case "formula":return {task:"formula",pages:results.flatMap(r=>r.task==="formula"?r.pages:[]),...extra};
+    }
+  }
+
+  private validate(request: ParseRequest,operations=false): void {
     requireTaskId(request.taskId);
 
     if (
@@ -124,7 +152,7 @@ export class ParseService {
       );
     }
 
-    if (typeof request.workspaceId !== "string" || !request.workspaceId.trim()) {
+    if (!operations && (typeof request.workspaceId !== "string" || !request.workspaceId.trim())) {
       throw new ModelRuntimeException(
         HttpStatus.BAD_REQUEST,
         "WORKSPACE_ID_REQUIRED",

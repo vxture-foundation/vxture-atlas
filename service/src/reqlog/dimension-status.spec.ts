@@ -19,7 +19,7 @@ import { billingReasons, hostOf } from "./record-facts";
  * unregistered NULL is exactly the unexplained empty value batch 4 ended.
  */
 describe("every nullable usage column is registered", () => {
-  const schema = readFileSync(resolve(__dirname, "../../prisma/schema.prisma"), "utf8");
+  const schema = readFileSync(resolve(__dirname, "../../prisma/schema.prisma"), "utf8").replace(/\r\n/g, "\n");
   const block = /model RequestRecord \{([\s\S]*?)\n\}/.exec(schema)?.[1] ?? "";
   const fields = block
     .split("\n")

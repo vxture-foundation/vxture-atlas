@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import {UpstreamCallFailure} from "./upstream-failure";
 
 import {
   BaseProvider,
@@ -24,6 +25,7 @@ import type {
   StreamEvent,
   ProviderParseRequest,
   ProviderParseResult,
+  UpstreamCallRecord,
 } from "../types/runtime.types";
 
 /**
@@ -134,6 +136,7 @@ export class OpenAiCompatibleProvider extends BaseProvider {
     let completionTokens = 0;
     let totalTokens = 0;
     let usageSeen = false;
+    let operationUpstream:UpstreamCallRecord|undefined;
 
     for (const page of request.pages) {
       const response = await this.postJson<OpenAiCompatibleChatResponse>(
@@ -147,20 +150,24 @@ export class OpenAiCompatibleProvider extends BaseProvider {
           // reading of a table is simply a wrong one.
           temperature: 0,
           response_format: { type: "json_object" },
+          ...(request.maxTokens===undefined ? {} : {max_tokens:request.maxTokens}),
         },
         undefined,
         "whole_response",
       );
 
-      if (response.usage) {
+      if (response.usage && (request.maxTokens===undefined ||
+        [response.usage.prompt_tokens,response.usage.completion_tokens,response.usage.total_tokens].every(v=>typeof v==="number"))) {
         usageSeen = true;
         promptTokens += response.usage.prompt_tokens ?? 0;
         completionTokens += response.usage.completion_tokens ?? 0;
         totalTokens += response.usage.total_tokens ?? 0;
       }
+      if(request.maxTokens!==undefined) operationUpstream={...(response.id ? {upstreamRequestId:response.id}:{}),...(response.usage?{rawUsage:response.usage as unknown as Record<string,unknown>}: {})};
 
       const content = response.choices?.[0]?.message?.content;
       if (typeof content !== "string" || content.trim() === "") {
+        if(request.maxTokens!==undefined)throw new UpstreamCallFailure(`parse model returned no content for page ${page.pageIndex}`,usageSeen?{promptTokens,completionTokens,totalTokens}:{},{...(operationUpstream?{upstream:operationUpstream}:{})});
         throw new Error(
           `parse model returned no content for page ${page.pageIndex}`,
         );
@@ -169,8 +176,14 @@ export class OpenAiCompatibleProvider extends BaseProvider {
       rendered.push({ pageIndex: page.pageIndex, rawContent: content });
     }
 
+    let parsed:ReturnType<typeof parseProviderParseResponse>;
+    try {parsed=parseProviderParseResponse(request.task, rendered);} catch(error) {
+      if(request.maxTokens!==undefined)throw new UpstreamCallFailure(error instanceof Error?error.message:"Invalid parse response",usageSeen?{promptTokens,completionTokens,totalTokens}:{},{...(operationUpstream?{upstream:operationUpstream}:{})});
+      throw error;
+    }
     return {
-      ...parseProviderParseResponse(request.task, rendered),
+      ...parsed,
+      ...(operationUpstream?{upstream:operationUpstream}:{}),
       // Summed across the per-page calls; absent when the upstream reported
       // none - metering must see NULL, not an invented zero.
       ...(usageSeen
