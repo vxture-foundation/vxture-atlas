@@ -1,4 +1,5 @@
 import { prisma } from "./prisma";
+import {OperationsService} from "./operations/operations.service";
 import { ProductGrantPolicyController } from "./governance/product-grant-policy.controller";
 import { ProductGrantPolicyRepository, PRODUCT_GRANT_POLICY_PRISMA } from "./governance/product-grant-policy.repository";
 import { HealthProbeScheduler } from "./health/health-probe.scheduler";
@@ -81,6 +82,7 @@ import { AuditMiddleware } from "./audit/audit.middleware";
     ServiceHealthS2sController,
   ],
   providers: [
+    OperationsService,
     { provide: PRODUCT_GRANT_POLICY_PRISMA, useValue: prisma },
     ProductGrantPolicyRepository,
     // Adds the `Retry-After` header that 200-s2s-provider-surface.md has

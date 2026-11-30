@@ -1,4 +1,5 @@
-import { HttpStatus, Inject, Injectable } from "@nestjs/common";
+import { OperationsService } from "../operations/operations.service";
+import { HttpStatus, Inject, Injectable, Optional } from "@nestjs/common";
 
 import { ModelRegistryService } from "../registry/model-registry.service";
 import { ModelRouterService } from "../router/model-router.service";
@@ -37,6 +38,7 @@ export class EmbeddingService {
     private readonly entitlements: PlatformEntitlementClient,
     @Inject(ModelRateLimiterService)
     private readonly rateLimiter: ModelRateLimiterService,
+    @Optional() @Inject(OperationsService) private readonly operations:OperationsService=new OperationsService(),
   ) {}
 
   async embed(
@@ -44,7 +46,7 @@ export class EmbeddingService {
     auth?: S2sAuthContext,
   ): Promise<EmbedResponse> {
     countingRejectionsSync(auth, request.requestId, () =>
-      this.validate(request),
+      this.validate(request,!!auth?.operations),
     );
 
     // Token claims first, body workspaceId as fallback; the gate keys grants
@@ -80,13 +82,16 @@ export class EmbeddingService {
           metering: { entitlements: this.entitlements, metric: "atlas.embed" },
         },
         async (meter) => {
-        const result = await gated.provider.embed({
+        const call = () => gated.provider.embed({
           endpointUrl: gated.model.endpointUrl,
           apiKey: gated.apiKey,
           modelCode: gated.model.modelCode,
           texts: request.texts,
           ...(gated.model.config != null ? { config: gated.model.config } : {}),
         });
+        const result=effectiveAuth?.operations
+          ? await this.operations.execute(effectiveAuth.operations,gated.model,gated.requestId,gated.attemptIndex??0,0,{...{},inputMultiplier:request.texts.length},true,call)
+          : await call();
 
         meter({
           ...(result.usage?.totalTokens !== undefined
@@ -107,7 +112,7 @@ export class EmbeddingService {
     );
   }
 
-  private validate(request: EmbedRequest): void {
+  private validate(request: EmbedRequest,operations=false): void {
     requireTaskId(request.taskId);
 
     if (
@@ -122,7 +127,7 @@ export class EmbeddingService {
       );
     }
 
-    if (typeof request.workspaceId !== "string" || !request.workspaceId.trim()) {
+    if (!operations && (typeof request.workspaceId !== "string" || !request.workspaceId.trim())) {
       throw new ModelRuntimeException(
         HttpStatus.BAD_REQUEST,
         "WORKSPACE_ID_REQUIRED",

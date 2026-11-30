@@ -38,6 +38,7 @@ import type { JWTVerifyGetKey } from "jose";
 
 import { verifyProductRequest, verifyProductToken } from "./jwt-shared";
 import { errorBody } from "../runtime.errors";
+import type {OperationsContext} from "../../operations/operations.types";
 
 // ============================================================================
 // Supply identity and scope
@@ -70,10 +71,12 @@ export interface S2sAuthContext {
   workspaceId?: string;
   userId?: string;
   jti?: string;
+  operations?:OperationsContext;
 }
 
 export interface S2sAuthenticatedRequest {
   headers: Record<string, unknown>;
+  body?: Record<string,unknown>;
   s2sAuth?: S2sAuthContext;
 }
 
@@ -126,6 +129,17 @@ export async function verifyS2sToken(
     );
   }
 
+  if(payload["profile"]!==undefined || payload["purpose"]!==undefined || payload["cost_subject_id"]!==undefined) {
+    const validId=(v:unknown)=>typeof v==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+    if(process.env["OPERATIONS_EXECUTION_ENABLED"]!=="true" || payload["profile"]!=="cost-subject-v1" || payload["purpose"]!=="product_operations" || mode!=="service" ||
+      !validId(payload["execution_id"])||!validId(payload["cost_subject_id"])||!validId(payload["authz_ref"])||
+      !["stable","beta"].includes(String(payload["environment"]))||typeof payload.exp!=="number"||!Number.isFinite(payload.exp)||payload.exp<=Date.now()/1000||
+      !["task_id","call_id"].every(k=>typeof payload[k]==="string"&&/^[\x21-\x7e]{1,128}$/.test(String(payload[k])))||
+      ["sub","realm","userType","tenant_id","org_id","workspace_id","active_org","active_workspace"].some(k=>payload[k]!==undefined))
+      throw new UnauthorizedException(errorBody("S2S_TOKEN_INVALID","Operations profile is disabled or malformed"));
+    return {callerProductCode,mode,scope,operations:{executionToken:token,executionId:String(payload["execution_id"]),costSubjectId:String(payload["cost_subject_id"]),environment:payload["environment"] as "stable"|"beta",taskId:String(payload["task_id"]),callId:String(payload["call_id"])}};
+  }
+
   // Tenancy identity. The platform's data model calls this a **tenant**
   // (`tenancy.tenants.type CHECK(personal/organization)`) and auto-creates a
   // `personal` tenant for every user, so "org" names only one of the two
@@ -162,6 +176,13 @@ export class S2sAuthGuard implements CanActivate {
       },
       verifyS2sToken,
     );
+    // Each surface must explicitly wire the operations lifecycle before admission.
+    if(req.s2sAuth.operations) {
+      const path=(req as S2sAuthenticatedRequest & {path?:string;method?:string}).path;
+      if(!path||!["/v1/chat","/v1/embed","/v1/rerank","/v1/parse"].includes(path))throw new UnauthorizedException(errorBody("S2S_TOKEN_WRONG_SCOPE","Operations lifecycle is not enabled for this surface"));
+      if(req.body?.["taskId"]!==req.s2sAuth.operations.taskId||req.body?.["requestId"]!==req.s2sAuth.operations.callId)
+        throw new UnauthorizedException(errorBody("S2S_TOKEN_INVALID","Operations task and call must match the execution ticket"));
+    }
     return true;
   }
 }
