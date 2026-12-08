@@ -361,12 +361,14 @@ export class ModelRuntimeService {
               latencyMs,
               errorCode: cancelled.code,
             });
+            const reportedUsage = usageFromError(error);
+            const upstream = upstreamFromError(error);
             await this.recordAttemptFailure(ctx, model, fallbackAttempt, {
               error: cancelled,
               latencyMs,
               startedAt,
-              ...(usageFromError(error) !== undefined ? { usage: usageFromError(error) } : {}),
-              ...(upstreamFromError(error) !== undefined ? { upstream: upstreamFromError(error) } : {}),
+              ...(reportedUsage !== undefined ? { usage: reportedUsage } : {}),
+              ...(upstream !== undefined ? { upstream } : {}),
             });
             throw cancelled;
           }
