@@ -457,6 +457,40 @@ jobs:
               return redirected
 
 
+          PROBE_PROGRAM = r'''
+          const http = require('node:http');
+          const path = process.argv[1];
+          if (!['/healthz', '/readyz'].includes(path)) process.exit(2);
+          const req = http.get({ hostname: '127.0.0.1', port: 3100, path,
+            timeout: path === '/healthz' ? 3000 : 10000 }, response => {
+            const chunks = []; let bytes = 0;
+            response.on('data', chunk => {
+              bytes += chunk.length;
+              if (bytes > 65536) { process.exitCode = 3; response.destroy(); return; }
+              chunks.push(chunk);
+            });
+            response.on('end', () => {
+              if (bytes > 65536) return;
+              try {
+                process.stdout.write(JSON.stringify({ status: response.statusCode,
+                  body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+              } catch { process.exitCode = 3; }
+            });
+            response.on('error', () => { process.exitCode = 3; });
+          });
+          req.on('timeout', () => req.destroy());
+          req.on('error', () => { process.exitCode = 3; });
+          '''
+
+
+          def probe_http(app, path, run):
+              require(path in ('/healthz', '/readyz'), 'invalid_health_path')
+              payload = run(['docker', 'exec', app, '/nodejs/bin/node', '-e', PROBE_PROGRAM, path], timeout=15)
+              require(len(payload) <= 128 * 1024, 'health_body_too_large')
+              result = json.loads(payload)
+              require(isinstance(result, dict) and type(result.get('status')) is int and isinstance(result.get('body'), dict), 'health_response_shape')
+              return result
+
           PY
           chmod 600 "$RUNNER_TEMP/atlas-pr154-image-proof.py"
 
@@ -506,7 +540,7 @@ jobs:
 
           proof = runpy.run_path(os.path.join(os.environ['RUNNER_TEMP'], 'atlas-pr154-image-proof.py'))
           ValidationError, require, sha = (proof[k] for k in ('ValidationError', 'require', 'sha'))
-          saved_config_digest, store_identity = (proof[k] for k in ('saved_config_digest', 'store_identity'))
+          saved_config_digest, store_identity, probe_http = (proof[k] for k in ('saved_config_digest', 'store_identity', 'probe_http'))
 
 
           def validate_event(event, env, checkout, parents, built_tag):
@@ -707,7 +741,7 @@ jobs:
               app_env = temp / 'app.env'
               app_env.write_text('\n'.join(['NODE_ENV=production', 'PORT=3100', 'DEPLOY_STAGE=dev', 'DATABASE_URL=postgresql://atlas_svc:' + svc_password + '@db:5432/' + DATABASE, 'OIDC_ISSUER=http://127.0.0.1:1/disabled', 'S2S_AUDIENCE=atlas', 'HEALTH_PROBES_ENABLED=false', 'OPERATIONS_EXECUTION_ENABLED=false', 'PLATFORM_API_URL=http://127.0.0.1:1/disabled']) + '\n')
               app_env.chmod(0o600)
-              run(['docker', 'run', '-d', '--name', app, '--label', label, '--network', network, '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory', '512m', '--pids-limit', '256', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m', '--env-file', str(app_env), '-p', '127.0.0.1::3100', app_ref])
+              run(['docker', 'run', '-d', '--name', app, '--label', label, '--network', network, '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory', '512m', '--pids-limit', '256', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m', '--env-file', str(app_env), app_ref])
               container = json.loads(run(['docker', 'container', 'inspect', app]))[0]
               report['stage'] = 'app_metadata'
               state = container.get('State') or {}
@@ -720,16 +754,17 @@ jobs:
               running_descriptor = container.get('ImageManifestDescriptor')
               require(running_descriptor is None or isinstance(running_descriptor, dict) and running_descriptor.get('digest') == image['platformDigest'], 'running_manifest_mismatch')
               require(set(container.get('NetworkSettings', {}).get('Networks', {})) == {network}, 'extra_container_network')
-              report['stage'] = 'app_published_port'
-              bindings = container.get('NetworkSettings', {}).get('Ports', {}).get('3100/tcp', [])
-              require(len(bindings) == 1 and bindings[0].get('HostIp') == '127.0.0.1' and bindings[0].get('HostPort', '').isdigit(), 'non_loopback_binding')
-              base = 'http://127.0.0.1:' + bindings[0]['HostPort']
-              opener = urllib.request.build_opener(NoRedirect())
+              report['stage'] = 'app_local_health'
+              require(not (container.get('HostConfig') or {}).get('PortBindings'), 'unexpected_host_port_configuration')
+              ports = (container.get('NetworkSettings') or {}).get('Ports')
+              require(ports is None or isinstance(ports, dict) and all(v is None or v == [] for v in ports.values()), 'unexpected_published_port')
+              def local_health(path):
+                envelope = probe_http(app, path, run)
+                require(envelope['status'] == 200, 'health_http_status')
+                return envelope['body']
               for attempt in range(50):
                 try:
-                  with opener.open(base + '/healthz', timeout=3) as response:
-                    require(response.status == 200, 'health_http_status')
-                    report['healthz'] = health_projection(json.load(response), image['identity'])
+                  report['healthz'] = health_projection(local_health('/healthz'), image['identity'])
                   break
                 except (OSError, ValueError, ValidationError):
                   if attempt == 49:
@@ -737,18 +772,16 @@ jobs:
                   time.sleep(1)
               for attempt in range(12):
                 try:
-                  with opener.open(base + '/readyz', timeout=10) as response:
-                    require(response.status == 200, 'ready_http_status')
-                    body = json.load(response)
-                    if isinstance(body, dict) and isinstance(body.get('checks'), dict):
-                      report['lastReadinessCheckStatus'] = {k: body['checks'].get(k, {}).get('status') if isinstance(body['checks'].get(k), dict) and body['checks'][k].get('status') in ('pass', 'warn', 'fail') else 'unavailable' for k in REQUIRED_CHECKS}
-                    report['readyz'] = health_projection(body, image['identity'], ready=True)
+                  body = local_health('/readyz')
+                  if isinstance(body, dict) and isinstance(body.get('checks'), dict):
+                    report['lastReadinessCheckStatus'] = {k: body['checks'].get(k, {}).get('status') if isinstance(body['checks'].get(k), dict) and body['checks'][k].get('status') in ('pass', 'warn', 'fail') else 'unavailable' for k in REQUIRED_CHECKS}
+                  report['readyz'] = health_projection(body, image['identity'], ready=True)
                   break
                 except (OSError, ValueError, ValidationError):
                   if attempt == 11:
                     raise ValidationError('isolated_readiness_failed') from None
                   time.sleep(1)
-              report['isolation'] = {'internalNetwork': True, 'onlyPublishedAddress': '127.0.0.1', 'platformOrProviderSecretsInjected': False, 'externalNetworkAttached': False, 'appImageRebuilt': False, 'modelCallRequested': False}
+              report['isolation'] = {'internalNetwork': True, 'publishedHostPorts': False, 'probeLocation': 'existing_app_container_loopback', 'platformOrProviderSecretsInjected': False, 'externalNetworkAttached': False, 'appImageRebuilt': False, 'modelCallRequested': False}
               report['passed'] = True
             except Exception as error:
               report['failureKind'] = type(error).__name__ if type(error).__name__ in ('ValidationError', 'TypeError', 'ValueError', 'KeyError', 'AttributeError', 'OSError') else 'OtherError'
