@@ -82,6 +82,9 @@ interface ModelRuntimeResponse {
   end(): void;
   flushHeaders?: () => void;
   on?(event: "close", listener: () => void): void;
+  off?(event: "close", listener: () => void): void;
+  readonly writableFinished?: boolean;
+  readonly destroyed?: boolean;
 }
 
 const V1_MODEL_FILTERS = ["scope", "tenantId", "applicationId", "applicationType"];
@@ -133,8 +136,20 @@ export class ModelRuntimeController {
       await this.streamChat(body, res, req.s2sAuth);
       return;
     }
-    const response = await this.runtime.chat(body, req.s2sAuth);
-    res.json(response satisfies ChatResponse);
+    const abort = new AbortController();
+    const onClose = (): void => {
+      // ServerResponse also closes after a successful response. Only a
+      // premature close cancels work; a completed result stays completed.
+      if (!res.writableFinished) abort.abort();
+    };
+    res.on?.("close", onClose);
+    if (res.destroyed) onClose();
+    try {
+      const response = await this.runtime.chat(body, req.s2sAuth, abort.signal);
+      if (!abort.signal.aborted) res.json(response satisfies ChatResponse);
+    } finally {
+      res.off?.("close", onClose);
+    }
   }
 
   /**

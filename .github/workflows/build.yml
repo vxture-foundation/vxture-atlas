@@ -356,3 +356,493 @@ jobs:
             "${ACR_REGISTRY}/${ACR_NAMESPACE}/${IMAGE}"; do
             retag "$repo"
           done
+
+  # One authorized internal PR only. Reuses the existing job's exact merge image.
+  # No production environment, deploy secrets, rebuild, or outbound model calls.
+  pr154-isolated-image-validation:
+    name: pr154-isolated-image-validation
+    needs: docker-build
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 154 &&
+          github.repository == 'vxture-foundation/vxture-atlas' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'codex/ai05-atlas-nonstream-cancel' &&
+          github.event.pull_request.base.ref == 'main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout exact PR merge and its two parents
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Prepare local-only exact config byte proof
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/atlas-pr154-image-proof.py" <<'PY'
+          import hashlib, json, pathlib, re, tarfile, urllib.parse, urllib.request
+
+          class ValidationError(Exception):
+              pass
+
+          def require(condition, code):
+              if not condition:
+                  raise ValidationError(code)
+
+          def sha(value):
+              return 'sha256:' + hashlib.sha256(value).hexdigest()
+
+          def saved_config_digest(archive, expected):
+              # Read exact saved bytes; never reserialize JSON, extract paths, or print config.
+              with tarfile.open(archive, 'r:*') as saved:
+                  members = saved.getmembers()
+                  manifests = [x for x in members if x.name == 'manifest.json']
+                  require(len(manifests) == 1 and manifests[0].isfile() and 0 < manifests[0].size <= 4 * 1024 * 1024, 'saved_manifest_invalid')
+                  manifest = json.load(saved.extractfile(manifests[0]))
+                  require(isinstance(manifest, list) and len(manifest) == 1 and isinstance(manifest[0], dict), 'saved_image_ambiguous')
+                  name = manifest[0].get('Config', '')
+                  require(isinstance(name, str) and bool(re.fullmatch(r'[A-Za-z0-9_./-]{1,256}', name)) and not name.startswith('/') and not any(x in ('.', '..', '') for x in name.split('/')), 'saved_config_path_invalid')
+                  configs = [x for x in members if x.name == name]
+                  require(len(configs) == 1 and configs[0].isfile() and 0 < configs[0].size <= 4 * 1024 * 1024, 'saved_config_invalid')
+                  actual = sha(saved.extractfile(configs[0]).read(4 * 1024 * 1024 + 1))
+                  require(actual == expected, 'saved_config_hash_mismatch')
+                  return actual
+
+          def store_identity(inspected, image):
+              local_id = inspected.get('Id')
+              require(isinstance(local_id, str) and bool(re.fullmatch(r'sha256:[0-9a-f]{64}', local_id)), 'invalid_pulled_id')
+              descriptor = inspected.get('Descriptor')
+              if descriptor is None:
+                  require(local_id == image['configDigest'], 'classic_config_id_mismatch')
+                  return {'store': 'classic', 'id': local_id}
+              require(isinstance(descriptor, dict), 'invalid_pulled_descriptor')
+              require(descriptor.get('digest') == image['manifestDigest'] and local_id == descriptor['digest'], 'containerd_target_mismatch')
+              require(descriptor.get('mediaType') in ('application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json', 'application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'), 'containerd_descriptor_type')
+              return {'store': 'containerd', 'id': local_id, 'descriptorDigest': descriptor['digest']}
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+              raise ValidationError('registry_redirect_refused')
+
+
+
+          class SafeRegistryRedirect(urllib.request.HTTPRedirectHandler):
+            max_redirections = 3
+            max_repeats = 2
+
+            def redirect_request(self, request, fp, code, message, headers, new_url):
+              try:
+                parsed = urllib.parse.urlsplit(new_url)
+                source = urllib.parse.urlsplit(request.full_url)
+                clean_path = urllib.parse.unquote(parsed.path)
+                require(len(new_url) <= 8192 and len(parsed.path) <= 4096, 'registry_redirect_refused')
+                require(not re.search(r'[\x00-\x20\x7f]', new_url + clean_path), 'registry_redirect_refused')
+                require(parsed.scheme == 'https' and parsed.port in (None, 443), 'registry_redirect_refused')
+                require(parsed.username is None and parsed.password is None and not parsed.fragment, 'registry_redirect_refused')
+                require(source.scheme == 'https' and source.hostname in ('ghcr.io', 'pkg-containers.githubusercontent.com'), 'registry_redirect_refused')
+                require(parsed.hostname in ('ghcr.io', 'pkg-containers.githubusercontent.com'), 'registry_redirect_refused')
+                require(not any(part in ('.', '..') for part in clean_path.split('/')), 'registry_redirect_refused')
+                require(request.get_method() in ('GET', 'HEAD'), 'registry_redirect_refused')
+              except (ValueError, TypeError):
+                raise ValidationError('registry_redirect_refused') from None
+              redirected = super().redirect_request(request, fp, code, message, headers, new_url)
+              if redirected and parsed.hostname != 'ghcr.io':
+                for name in ('Authorization', 'Proxy-authorization', 'Cookie', 'Referer'):
+                  redirected.remove_header(name)
+              return redirected
+
+
+          PROBE_PROGRAM = r'''
+          const http = require('node:http');
+          const path = process.argv[1];
+          if (!['/healthz', '/readyz'].includes(path)) process.exit(2);
+          const req = http.get({ hostname: '127.0.0.1', port: 3100, path,
+            timeout: path === '/healthz' ? 3000 : 10000 }, response => {
+            const chunks = []; let bytes = 0;
+            response.on('data', chunk => {
+              bytes += chunk.length;
+              if (bytes > 65536) { process.exitCode = 3; response.destroy(); return; }
+              chunks.push(chunk);
+            });
+            response.on('end', () => {
+              if (bytes > 65536) return;
+              try {
+                process.stdout.write(JSON.stringify({ status: response.statusCode,
+                  body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+              } catch { process.exitCode = 3; }
+            });
+            response.on('error', () => { process.exitCode = 3; });
+          });
+          req.on('timeout', () => req.destroy());
+          req.on('error', () => { process.exitCode = 3; });
+          '''
+
+
+          def probe_http(app, path, run):
+              require(path in ('/healthz', '/readyz'), 'invalid_health_path')
+              payload = run(['docker', 'exec', app, '/nodejs/bin/node', '-e', PROBE_PROGRAM, path], timeout=15)
+              require(len(payload) <= 128 * 1024, 'health_body_too_large')
+              result = json.loads(payload)
+              require(isinstance(result, dict) and type(result.get('status')) is int and isinstance(result.get('body'), dict), 'health_response_shape')
+              return result
+
+          PY
+          chmod 600 "$RUNNER_TEMP/atlas-pr154-image-proof.py"
+
+      - name: Pull digest and boot isolated exact image with PostgreSQL 18
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_IMAGE_TAG: ${{ needs.docker-build.outputs.image_tag }}
+        run: |
+          python3 - <<'PY'
+          """Exact existing PR image boot; no image build or release."""
+          import base64
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import secrets
+          import signal
+          import shutil
+          import subprocess
+          import tempfile
+          import runpy
+          import time
+          import urllib.parse
+          import urllib.request
+
+          REPOSITORY = 'vxture-foundation/vxture-atlas'
+          REPOSITORY_ID = 1341323736
+          PR_NUMBER = 154
+          HEAD_BRANCH = 'codex/ai05-atlas-nonstream-cancel'
+          IMAGE = 'ghcr.io/vxture-foundation/atlas-app'
+          REGISTRY_REPOSITORY = 'vxture-foundation/atlas-app'
+          DATABASE = 'atlas_validation'
+          REQUIRED_CHECKS = ('database', 'modelRegistry', 'providerKeys', 'usageSummaryRead', 'reqlogPartitions')
+          SEED_SQL = """
+          INSERT INTO model.model_providers(id,provider_code,provider_type,provider_name)
+          VALUES('15400000-0000-4000-8000-000000000001','validation_no_egress','private','Local synthetic readiness fixture');
+          INSERT INTO model.models(id,provider_id,model_code,protocol,model_name,endpoint_url,
+           context_window,max_output_tokens,capabilities,supports_streaming)
+          VALUES('15400000-0000-4000-8000-000000000002','15400000-0000-4000-8000-000000000001',
+           'validation_no_dispatch','openai-chat-completions','Local synthetic model',
+           'http://127.0.0.1:1/v1',1024,8,ARRAY['chat'],true);
+          SELECT count(*) FROM reqlog.ensure_partitions(3);
+          """
+
+          proof = runpy.run_path(os.path.join(os.environ['RUNNER_TEMP'], 'atlas-pr154-image-proof.py'))
+          ValidationError, require, sha = (proof[k] for k in ('ValidationError', 'require', 'sha'))
+          saved_config_digest, store_identity, probe_http = (proof[k] for k in ('saved_config_digest', 'store_identity', 'probe_http'))
+
+
+          def validate_event(event, env, checkout, parents, built_tag):
+            pr = event.get('pull_request', {})
+            repo = event.get('repository', {})
+            require(env.get('GITHUB_EVENT_NAME') == 'pull_request', 'not_pull_request')
+            require(env.get('GITHUB_REPOSITORY') == REPOSITORY, 'repository_mismatch')
+            require(repo.get('full_name') == REPOSITORY and repo.get('id') == REPOSITORY_ID, 'repository_mismatch')
+            require(event.get('number') == PR_NUMBER and pr.get('number') == PR_NUMBER, 'pr_mismatch')
+            require(pr.get('state') == 'open', 'pr_not_open')
+            require(pr.get('head', {}).get('repo', {}).get('full_name') == REPOSITORY, 'foreign_head')
+            require(pr.get('head', {}).get('repo', {}).get('id') == REPOSITORY_ID, 'foreign_head')
+            require(pr.get('head', {}).get('ref') == HEAD_BRANCH, 'branch_mismatch')
+            require(pr.get('base', {}).get('repo', {}).get('full_name') == REPOSITORY, 'base_mismatch')
+            require(pr.get('base', {}).get('ref') == 'main', 'base_mismatch')
+            merge = env.get('GITHUB_SHA', '')
+            head = pr.get('head', {}).get('sha', '')
+            base = pr.get('base', {}).get('sha', '')
+            require(all(isinstance(x, str) and re.fullmatch('[0-9a-f]{40}', x) for x in (merge, head, base)), 'invalid_sha')
+            require(env.get('GITHUB_REF') == 'refs/pull/154/merge', 'ref_mismatch')
+            require(checkout == merge and parents == [base, head], 'merge_parent_mismatch')
+            require(built_tag == 'sha-' + merge[:7], 'built_tag_mismatch')
+            return {'pr': PR_NUMBER, 'headSha': head, 'baseSha': base, 'mergeSha': merge, 'imageTag': built_tag}
+
+
+          def safe_identity(config, expected):
+            require(config.get('architecture') == 'amd64' and config.get('os') == 'linux', 'platform_mismatch')
+            values = {}
+            for row in config.get('config', {}).get('Env', []):
+              key, sep, value = row.partition('=')
+              require(not re.search(r'(TOKEN|SECRET|API_KEY|PASSWORD|DATABASE_URL|OIDC|PLATFORM_)', key), 'unexpected_image_credential_or_endpoint')
+              if sep and key in ('APP_VERSION', 'GIT_SHA', 'BUILD_TIME', 'DEPLOY_STAGE'):
+                require(key not in values, 'duplicate_identity')
+                values[key] = value
+            require(values.get('APP_VERSION') == 'dev', 'image_version_mismatch')
+            require(values.get('GIT_SHA') == expected['mergeSha'][:8], 'image_git_mismatch')
+            require(values.get('DEPLOY_STAGE') == 'dev', 'image_stage_mismatch')
+            require(bool(re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', values.get('BUILD_TIME', ''))), 'image_build_time_missing')
+            return values
+
+
+          def health_projection(body, expected, ready=False):
+            require(isinstance(body, dict), 'health_shape')
+            require(body.get('service') == 'atlas' and body.get('product') == 'vxture', 'health_service_mismatch')
+            require(body.get('version') == 'dev' and body.get('gitSha') == expected['GIT_SHA'], 'health_identity_mismatch')
+            require(body.get('stage') == 'dev' and body.get('buildTime') == expected['BUILD_TIME'], 'health_identity_mismatch')
+            require(body.get('status') == ('ready' if ready else 'ok'), 'readiness_not_ready' if ready else 'health_not_ok')
+            result = {k: body[k] for k in ('service', 'product', 'version', 'gitSha', 'stage', 'buildTime', 'status')}
+            if ready:
+              checks = body.get('checks')
+              require(isinstance(checks, dict), 'readiness_checks_missing')
+              require(all(isinstance(checks.get(k), dict) and checks[k].get('status') == 'pass' for k in REQUIRED_CHECKS), 'readiness_check_failed')
+              require(checks['modelRegistry'].get('activeModels') == 1, 'fixture_model_count')
+              result['checks'] = {k: {'status': checks[k]['status']} for k in REQUIRED_CHECKS}
+              result['activeModels'] = 1
+            return result
+
+
+          NoRedirect, SafeRegistryRedirect = (proof[k] for k in ('NoRedirect', 'SafeRegistryRedirect'))
+
+
+          def registry_identity(token, actor, expected):
+            token_opener = urllib.request.build_opener(NoRedirect())
+            opener = urllib.request.build_opener(SafeRegistryRedirect())
+            auth = base64.b64encode((actor + ':' + token).encode()).decode()
+            url = 'https://ghcr.io/token?' + urllib.parse.urlencode({'service': 'ghcr.io', 'scope': 'repository:' + REGISTRY_REPOSITORY + ':pull'})
+            with token_opener.open(urllib.request.Request(url, headers={'Authorization': 'Basic ' + auth}), timeout=30) as response:
+              payload = json.load(response)
+            bearer = payload.get('token')
+            require(isinstance(bearer, str) and bearer, 'registry_auth_failed')
+
+            def fetch(path, accept):
+              headers = {'Authorization': 'Bearer ' + bearer, 'Accept': accept}
+              with opener.open(urllib.request.Request('https://ghcr.io/v2/' + REGISTRY_REPOSITORY + '/' + path, headers=headers), timeout=30) as response:
+                data = response.read(4 * 1024 * 1024 + 1)
+                require(len(data) <= 4 * 1024 * 1024, 'registry_body_too_large')
+                digest = sha(data)
+                require(not response.headers.get('Docker-Content-Digest') or response.headers['Docker-Content-Digest'] == digest, 'manifest_hash_mismatch')
+                return json.loads(data), digest
+
+            accept = ','.join(['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json', 'application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'])
+            manifest, digest = fetch('manifests/' + expected['imageTag'], accept)
+            _, alias_digest = fetch('manifests/pr-154', accept)
+            require(digest == alias_digest, 'pr_tag_substitution')
+            platform_digest = digest
+            if 'manifests' in manifest:
+              descriptors = [m for m in manifest['manifests'] if m.get('platform', {}).get('os') == 'linux' and m.get('platform', {}).get('architecture') == 'amd64']
+              require(len(descriptors) == 1, 'platform_manifest_ambiguous')
+              descriptor = descriptors[0]['digest']
+              require(bool(re.fullmatch(r'sha256:[0-9a-f]{64}', descriptor)), 'invalid_digest')
+              manifest, platform_digest = fetch('manifests/' + descriptor, accept)
+              require(platform_digest == descriptor, 'platform_digest_mismatch')
+            config_digest = manifest.get('config', {}).get('digest', '')
+            require(bool(re.fullmatch(r'sha256:[0-9a-f]{64}', config_digest)), 'invalid_config_digest')
+            config, actual = fetch('blobs/' + config_digest, 'application/octet-stream')
+            require(actual == config_digest, 'config_hash_mismatch')
+            return {'manifestDigest': digest, 'platformDigest': platform_digest, 'configDigest': config_digest, 'identity': safe_identity(config, expected)}
+
+
+          def run(args, *, data=None, timeout=90, env=None):
+            try:
+              result = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=env)
+            except (OSError, subprocess.TimeoutExpired):
+              raise ValidationError('subprocess_unavailable_or_timeout') from None
+            require(result.returncode == 0, 'subprocess_failed')
+            return result.stdout
+
+
+          def main():
+            report = {'scope': 'PR154 exact existing image boot on ephemeral runner; no rebuild, deployment or model call', 'passed': False, 'rawLogsPrintedOrStored': False}
+            temp = pathlib.Path(tempfile.mkdtemp(prefix='atlas-pr154-', dir=os.environ['RUNNER_TEMP']))
+            os.chmod(temp, 0o700)
+            suffix = secrets.token_hex(6)
+            network, db, app = ('atlas-pr154-' + suffix + '-' + x for x in ('net', 'db', 'app'))
+            cleanup_ok = True
+            run_id = os.environ.get('GITHUB_RUN_ID', '')
+            attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '')
+            require(run_id.isdigit() and attempt.isdigit(), 'invalid_run_identity')
+            label = 'atlas.pr154.validation-run=' + run_id + '-' + attempt
+            def interrupted(_signum, _frame):
+              raise ValidationError('validation_cancelled')
+            signal.signal(signal.SIGTERM, interrupted)
+            try:
+              checkout = run(['git', 'rev-parse', 'HEAD']).decode().strip()
+              parents = run(['git', 'show', '-s', '--format=%P', 'HEAD']).decode().strip().split()
+              event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+              expected = validate_event(event, os.environ, checkout, parents, os.environ.get('BUILT_IMAGE_TAG', ''))
+              report['source'] = expected
+              token = os.environ.pop('GH_TOKEN', '')
+              actor = os.environ.get('GITHUB_ACTOR', '')
+              require(bool(token and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', actor)), 'registry_credentials_missing')
+              config_dir = temp / 'docker-config'
+              config_dir.mkdir(mode=0o700)
+              os.environ['DOCKER_CONFIG'] = str(config_dir)
+              run(['docker', 'login', 'ghcr.io', '--username', actor, '--password-stdin'], data=token.encode())
+              image = registry_identity(token, actor, expected)
+              token = ''
+              report['image'] = image
+              app_ref = IMAGE + '@' + image['manifestDigest']
+              run(['docker', 'pull', '--platform=linux/amd64', app_ref], timeout=180)
+              inspected = json.loads(run(['docker', 'image', 'inspect', app_ref]))[0]
+              pulled_id = inspected.get('Id', '')
+              pulled_refs = inspected.get('RepoDigests', [])
+              descriptor = inspected.get('Descriptor', {}).get('digest')
+              require(bool(re.fullmatch(r'sha256:[0-9a-f]{64}', pulled_id)), 'invalid_pulled_id')
+              require(isinstance(pulled_refs, list) and all(isinstance(x, str) and re.fullmatch(re.escape(IMAGE) + r'@sha256:[0-9a-f]{64}', x) for x in pulled_refs), 'unexpected_pulled_reference')
+              require(descriptor is None or bool(re.fullmatch(r'sha256:[0-9a-f]{64}', descriptor)), 'invalid_pulled_descriptor')
+              report['dockerInspect'] = {'id': pulled_id, 'repoDigests': pulled_refs, 'descriptorDigest': descriptor,
+                'identity': safe_identity({'architecture': inspected['Architecture'], 'os': inspected['Os'], 'config': inspected['Config']}, expected)}
+              store = store_identity(inspected, image)
+              report['dockerInspect']['store'] = store['store']
+              archive = temp / 'exact-image.tar'
+              run(['docker', 'image', 'save', '--platform=linux/amd64', '-o', str(archive), app_ref], timeout=180)
+              report['image']['savedConfigDigest'] = saved_config_digest(archive, image['configDigest'])
+              archive.unlink()
+              require(inspected.get('Config', {}).get('User') in ('nonroot', '65532', '65532:65532'), 'runtime_user_not_nonroot')
+              require(app_ref in inspected.get('RepoDigests', []), 'pulled_digest_mismatch')
+              require(safe_identity({'architecture': inspected['Architecture'], 'os': inspected['Os'], 'config': inspected['Config']}, expected) == image['identity'], 'pulled_identity_mismatch')
+              report['image']['dockerPulledDigestAndConfigMatch'] = True
+              run(['docker', 'pull', 'postgres:18'], timeout=180)
+              pg_image = json.loads(run(['docker', 'image', 'inspect', 'postgres:18']))[0]
+              pg_refs = [x for x in pg_image.get('RepoDigests', []) if re.fullmatch(r'postgres@sha256:[0-9a-f]{64}', x)]
+              require(len(pg_refs) == 1, 'postgres_digest_ambiguous')
+              report['postgresImage'] = pg_refs[0]
+              run(['docker', 'network', 'create', '--internal', '--label', label, network])
+              net = json.loads(run(['docker', 'network', 'inspect', network]))[0]
+              require(net.get('Internal') is True and net.get('Driver') == 'bridge', 'network_not_internal')
+              admin_password, svc_password = secrets.token_hex(24), secrets.token_hex(24)
+              pg_env = temp / 'pg.env'
+              pg_env.write_text('POSTGRES_PASSWORD=' + admin_password + '\nPOSTGRES_DB=' + DATABASE + '\nVALIDATION_SVC_PASSWORD=' + svc_password + '\n')
+              pg_env.chmod(0o600)
+              run(['docker', 'run', '-d', '--name', db, '--label', label, '--network', network, '--network-alias', 'db', '--memory', '1g', '--pids-limit', '256', '--env-file', str(pg_env), '--tmpfs', '/var/lib/postgresql:rw,size=768m', pg_refs[0]])
+              db_container = json.loads(run(['docker', 'container', 'inspect', db]))[0]
+              require(set(db_container.get('NetworkSettings', {}).get('Networks', {})) == {network}, 'extra_database_network')
+              require(not db_container.get('HostConfig', {}).get('PortBindings'), 'database_port_published')
+              require('/var/lib/postgresql' in db_container.get('HostConfig', {}).get('Tmpfs', {}) and not any(x.get('Type') == 'volume' for x in db_container.get('Mounts', [])), 'database_storage_not_ephemeral')
+              for attempt in range(40):
+                try:
+                  run(['docker', 'exec', db, 'pg_isready', '-U', 'postgres', '-d', DATABASE], timeout=5)
+                  break
+                except ValidationError:
+                  if attempt == 39:
+                    raise ValidationError('postgres_boot_timeout') from None
+                  time.sleep(1)
+              ddl_root = pathlib.Path('deploy/database/ddl')
+              ddl = [ddl_root / n for n in ('00_baseline.sql', '97_service_role.sql', '98_column_locks.sql')] + sorted((ddl_root / 'incr').glob('*.sql'))
+              require(len(ddl) == 16 and all(p.is_file() and not p.is_symlink() for p in ddl), 'ddl_inventory_changed')
+              report['ddl'] = [{'path': str(p), 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in ddl]
+              psql = ['docker', 'exec', '-i', db, 'psql', '-q', '-U', 'postgres', '-d', DATABASE, '-v', 'ON_ERROR_STOP=1']
+              for path in ddl:
+                run(psql, data=path.read_bytes())
+              run(psql, data=("ALTER ROLE atlas_svc PASSWORD '" + svc_password + "';\n" + SEED_SQL).encode())
+              role_sql = b"SELECT current_user='atlas_svc' AND current_database()='atlas_validation' AND (SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication FROM pg_roles WHERE rolname=current_user) AND (SELECT count(*)=1 FROM model.models) AND (SELECT count(*)=0 FROM key.provider_api_keys) AND (SELECT count(*)=0 FROM reqlog.operations_outbox) AND current_setting('server_version_num')::int BETWEEN 180000 AND 189999;"
+              role = run(['docker', 'exec', '-i', db, 'sh', '-c', 'PGPASSWORD="$VALIDATION_SVC_PASSWORD" exec psql -h 127.0.0.1 -U atlas_svc -d atlas_validation -qAt -v ON_ERROR_STOP=1'], data=role_sql).decode().strip()
+              require(role == 't', 'service_role_or_fixture_failed')
+              report['database'] = {'major': 18, 'runtimeRole': 'atlas_svc', 'superuser': False, 'ddlFilesApplied': len(ddl), 'syntheticActiveModels': 1, 'providerKeys': 0, 'operationsOutboxRows': 0, 'persistentVolume': False}
+              report['stage'] = 'app_start'
+              app_env = temp / 'app.env'
+              app_env.write_text('\n'.join(['NODE_ENV=production', 'PORT=3100', 'DEPLOY_STAGE=dev', 'DATABASE_URL=postgresql://atlas_svc:' + svc_password + '@db:5432/' + DATABASE, 'OIDC_ISSUER=http://127.0.0.1:1/disabled', 'S2S_AUDIENCE=atlas', 'HEALTH_PROBES_ENABLED=false', 'OPERATIONS_EXECUTION_ENABLED=false', 'PLATFORM_API_URL=http://127.0.0.1:1/disabled']) + '\n')
+              app_env.chmod(0o600)
+              run(['docker', 'run', '-d', '--name', app, '--label', label, '--network', network, '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory', '512m', '--pids-limit', '256', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m', '--env-file', str(app_env), app_ref])
+              container = json.loads(run(['docker', 'container', 'inspect', app]))[0]
+              report['stage'] = 'app_metadata'
+              state = container.get('State') or {}
+              ports = (container.get('NetworkSettings') or {}).get('Ports')
+              port = ports.get('3100/tcp') if isinstance(ports, dict) else None
+              report['appContainer'] = {'state': state.get('Status') if state.get('Status') in ('running', 'exited', 'created', 'dead', 'restarting') else 'unavailable',
+                'exitCode': state.get('ExitCode') if type(state.get('ExitCode')) is int and 0 <= state['ExitCode'] <= 255 else None,
+                'portValueType': 'null' if port is None else 'list' if isinstance(port, list) else 'other', 'portCount': len(port) if isinstance(port, list) else None}
+              require(container.get('Image') == pulled_id and container.get('Config', {}).get('Image') == app_ref, 'running_image_mismatch')
+              running_descriptor = container.get('ImageManifestDescriptor')
+              require(running_descriptor is None or isinstance(running_descriptor, dict) and running_descriptor.get('digest') == image['platformDigest'], 'running_manifest_mismatch')
+              require(set(container.get('NetworkSettings', {}).get('Networks', {})) == {network}, 'extra_container_network')
+              report['stage'] = 'app_local_health'
+              require(not (container.get('HostConfig') or {}).get('PortBindings'), 'unexpected_host_port_configuration')
+              ports = (container.get('NetworkSettings') or {}).get('Ports')
+              require(ports is None or isinstance(ports, dict) and all(v is None or v == [] for v in ports.values()), 'unexpected_published_port')
+              def local_health(path):
+                envelope = probe_http(app, path, run)
+                require(envelope['status'] == 200, 'health_http_status')
+                return envelope['body']
+              for attempt in range(50):
+                try:
+                  report['healthz'] = health_projection(local_health('/healthz'), image['identity'])
+                  break
+                except (OSError, ValueError, ValidationError):
+                  if attempt == 49:
+                    raise ValidationError('isolated_image_boot_or_health_failed') from None
+                  time.sleep(1)
+              for attempt in range(12):
+                try:
+                  body = local_health('/readyz')
+                  if isinstance(body, dict) and isinstance(body.get('checks'), dict):
+                    report['lastReadinessCheckStatus'] = {k: body['checks'].get(k, {}).get('status') if isinstance(body['checks'].get(k), dict) and body['checks'][k].get('status') in ('pass', 'warn', 'fail') else 'unavailable' for k in REQUIRED_CHECKS}
+                  report['readyz'] = health_projection(body, image['identity'], ready=True)
+                  break
+                except (OSError, ValueError, ValidationError):
+                  if attempt == 11:
+                    raise ValidationError('isolated_readiness_failed') from None
+                  time.sleep(1)
+              report['isolation'] = {'internalNetwork': True, 'publishedHostPorts': False, 'probeLocation': 'existing_app_container_loopback', 'platformOrProviderSecretsInjected': False, 'externalNetworkAttached': False, 'appImageRebuilt': False, 'modelCallRequested': False}
+              report['passed'] = True
+            except Exception as error:
+              report['failureKind'] = type(error).__name__ if type(error).__name__ in ('ValidationError', 'TypeError', 'ValueError', 'KeyError', 'AttributeError', 'OSError') else 'OtherError'
+              code = str(error) if isinstance(error, ValidationError) else 'validation_failed'
+              report['failureCode'] = code if re.fullmatch('[a-z_]{1,64}', code) else 'validation_failed'
+            finally:
+              for args in (['docker', 'rm', '-f', '-v', app], ['docker', 'rm', '-f', '-v', db], ['docker', 'network', 'rm', network]):
+                try:
+                  subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                except (OSError, subprocess.TimeoutExpired):
+                  cleanup_ok = False
+              for kind, name in (('container', app), ('container', db), ('network', network)):
+                try:
+                  probe = subprocess.run(['docker', kind, 'inspect', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                  if probe.returncode == 0:
+                    cleanup_ok = False
+                except (OSError, subprocess.TimeoutExpired):
+                  cleanup_ok = False
+              shutil.rmtree(temp, ignore_errors=True)
+              report['cleanupAttempted'] = True
+              report['cleanupVerifiedResourcesAbsent'] = cleanup_ok
+              if not cleanup_ok:
+                report['passed'] = False
+                report['failureCode'] = 'cleanup_failed'
+              report['finishedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+              safe = json.dumps(report, indent=2)
+              print(safe)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                summary.write('### PR154 isolated exact image validation\n\n```json\n' + safe + '\n```\n')
+            return 0 if report['passed'] else 1
+
+
+          if __name__ == '__main__':
+            raise SystemExit(main())
+          PY
+
+      # Python finally handles success/failure; this step also covers cancellation.
+      # Labels select only this run/attempt's ephemeral validation resources.
+      - name: Verify isolated runner cleanup
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          run_id = os.environ['GITHUB_RUN_ID']
+          attempt = os.environ['GITHUB_RUN_ATTEMPT']
+          assert run_id.isdigit() and attempt.isdigit()
+          marker = 'atlas.pr154.validation-run=' + run_id + '-' + attempt
+          def ids(args):
+              p = subprocess.run(args, capture_output=True, text=True, check=True, timeout=20)
+              rows = p.stdout.split()
+              assert all(re.fullmatch('[0-9a-f]{12,64}', x) for x in rows)
+              return rows
+          for kind, listing, removal in [
+              ('containers', ['docker','ps','-aq','--filter','label='+marker], ['docker','rm','-f','-v']),
+              ('networks', ['docker','network','ls','-q','--filter','label='+marker], ['docker','network','rm']),
+          ]:
+              for resource in ids(listing):
+                  subprocess.run(removal+[resource], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=30)
+              assert not ids(listing), 'validation cleanup incomplete'
+          from pathlib import Path
+          Path(os.environ['RUNNER_TEMP'], 'atlas-pr154-image-proof.py').unlink(missing_ok=True)
+          print(json.dumps({'validationResourcesAbsent': True}))
+          PY
