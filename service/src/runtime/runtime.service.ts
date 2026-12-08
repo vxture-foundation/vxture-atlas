@@ -226,10 +226,12 @@ export class ModelRuntimeService {
   async chat(
     request: ChatRequest,
     auth?: S2sAuthContext,
+    signal?: AbortSignal,
   ): Promise<ChatResponse> {
     request=this.operationsRequest(request,auth);
     const ctx = await this.beginChatRequest(request, auth, "model_runtime_request_start", false);
     const { routed, modelCode, requestId } = ctx;
+    const upstreamSignal = combineSignals(signal, ctx.deadline);
 
     try {
       const models = await this.resolveCandidatesOrFail(
@@ -239,9 +241,9 @@ export class ModelRuntimeService {
       let lastProviderError: ModelRuntimeException | undefined;
 
       for (const [candidateIndex, { model, fallbackAttempt }] of models.entries()) {
-        // B6: a spent budget ends the chain - trying a fallback would spend
-        // time the caller no longer has.
-        if (ctx.deadline?.aborted && lastProviderError !== undefined) break;
+        // A spent budget or disconnected caller ends the chain before any
+        // fallback can spend more time or tokens.
+        if ((ctx.deadline?.aborted || signal?.aborted) && lastProviderError !== undefined) break;
         if (this.skipTripped(ctx, model, fallbackAttempt, models.length, candidateIndex)) continue;
 
         await this.assertQuotaOrRecordRefusal(
@@ -255,17 +257,22 @@ export class ModelRuntimeService {
         let operation:OperationsReservation|undefined;
         let upstreamStarted=false;
         let operationFinalized=false;
+        let providerCompleted = false;
 
         try {
+          signal?.throwIfAborted();
           const provider = this.router.resolve(model);
           const apiKey = await resolveApiKey({ resolveManagedKey: this.resolveManagedKey }, model, requestId);
+          signal?.throwIfAborted();
           const outputCap=this.operationsOutputCap(model,request,auth);
           if(auth?.operations)operation=await this.operations.begin(auth.operations,model,requestId,fallbackAttempt,outputCap!);
+          signal?.throwIfAborted();
           this.logAttempt(ctx, model, fallbackAttempt, "model_runtime_provider_start", "started");
           upstreamStarted=true;
           const providerResponse = await provider.chat(
-            this.buildUpstreamRequest(model, outputCap===undefined ? request : {...request,maxTokens:outputCap}, apiKey, ctx.deadline),
+            this.buildUpstreamRequest(model, outputCap===undefined ? request : {...request,maxTokens:outputCap}, apiKey, upstreamSignal),
           );
+          providerCompleted = true;
           if(operation) {
             operationFinalized=true;
             await this.operations.finish(operation,new Date(startedAt),"succeeded",providerResponse.usageReported===false ? undefined : providerResponse,providerResponse.upstream);
@@ -331,12 +338,37 @@ export class ModelRuntimeService {
               : {}),
           };
         } catch (error) {
-          if(auth?.operations && (!upstreamStarted || operationFinalized))throw error;
+          // The model already completed. Accounting failure is not a client
+          // cancellation or a reason to generate and charge for a fallback.
+          if (providerCompleted) throw error;
+          const clientAborted = signal?.aborted && !ctx.deadline?.aborted;
+          if(auth?.operations && (operationFinalized || (!upstreamStarted && !clientAborted)))throw error;
           if(operation) {
             const measured=usageFromError(error);
             const complete=measured && measured.promptTokens!==undefined && measured.completionTokens!==undefined && measured.totalTokens!==undefined
               ? {...measured,promptTokens:measured.promptTokens,completionTokens:measured.completionTokens,totalTokens:measured.totalTokens} : undefined;
-            await this.operations.finish(operation,new Date(startedAt),"failed",complete,upstreamFromError(error));
+            await this.operations.finish(operation,new Date(startedAt),clientAborted ? "cancelled" : "failed",complete,upstreamFromError(error));
+          }
+          if (clientAborted) {
+            const cancelled = new ModelRuntimeException(
+              HttpStatus.BAD_REQUEST,
+              "CLIENT_ABORTED",
+              "client disconnected before the response completed",
+              { requestId, modelCode: model.modelCode, provider: model.provider },
+            );
+            const latencyMs = Date.now() - startedAt;
+            this.logAttempt(ctx, model, fallbackAttempt, "model_runtime_request_failed", "client_aborted", {
+              latencyMs,
+              errorCode: cancelled.code,
+            });
+            await this.recordAttemptFailure(ctx, model, fallbackAttempt, {
+              error: cancelled,
+              latencyMs,
+              startedAt,
+              ...(usageFromError(error) !== undefined ? { usage: usageFromError(error) } : {}),
+              ...(upstreamFromError(error) !== undefined ? { upstream: upstreamFromError(error) } : {}),
+            });
+            throw cancelled;
           }
           lastProviderError = preferReported(
             lastProviderError,
@@ -1276,8 +1308,8 @@ export class ModelRuntimeService {
    * it - the request simply goes upstream without the field, and the answer
    * still looks like an answer.
    *
-   * `signal` is the one real difference: a non-streaming call has nothing to
-   * abort partway.
+   * Both paths pass their caller cancellation and request deadline through
+   * `signal`, including a non-streaming response still waiting for its body.
    */
   /**
    * TD-049. Everything both chat surfaces do before their first candidate.
