@@ -381,6 +381,85 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Prepare local-only exact config byte proof
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/atlas-pr154-image-proof.py" <<'PY'
+          import hashlib, json, pathlib, re, tarfile, urllib.parse, urllib.request
+
+          class ValidationError(Exception):
+              pass
+
+          def require(condition, code):
+              if not condition:
+                  raise ValidationError(code)
+
+          def sha(value):
+              return 'sha256:' + hashlib.sha256(value).hexdigest()
+
+          def saved_config_digest(archive, expected):
+              # Read exact saved bytes; never reserialize JSON, extract paths, or print config.
+              with tarfile.open(archive, 'r:*') as saved:
+                  members = saved.getmembers()
+                  manifests = [x for x in members if x.name == 'manifest.json']
+                  require(len(manifests) == 1 and manifests[0].isfile() and 0 < manifests[0].size <= 4 * 1024 * 1024, 'saved_manifest_invalid')
+                  manifest = json.load(saved.extractfile(manifests[0]))
+                  require(isinstance(manifest, list) and len(manifest) == 1 and isinstance(manifest[0], dict), 'saved_image_ambiguous')
+                  name = manifest[0].get('Config', '')
+                  require(isinstance(name, str) and bool(re.fullmatch(r'[A-Za-z0-9_./-]{1,256}', name)) and not name.startswith('/') and not any(x in ('.', '..', '') for x in name.split('/')), 'saved_config_path_invalid')
+                  configs = [x for x in members if x.name == name]
+                  require(len(configs) == 1 and configs[0].isfile() and 0 < configs[0].size <= 4 * 1024 * 1024, 'saved_config_invalid')
+                  actual = sha(saved.extractfile(configs[0]).read(4 * 1024 * 1024 + 1))
+                  require(actual == expected, 'saved_config_hash_mismatch')
+                  return actual
+
+          def store_identity(inspected, image):
+              local_id = inspected.get('Id')
+              require(isinstance(local_id, str) and bool(re.fullmatch(r'sha256:[0-9a-f]{64}', local_id)), 'invalid_pulled_id')
+              descriptor = inspected.get('Descriptor')
+              if descriptor is None:
+                  require(local_id == image['configDigest'], 'classic_config_id_mismatch')
+                  return {'store': 'classic', 'id': local_id}
+              require(isinstance(descriptor, dict), 'invalid_pulled_descriptor')
+              require(descriptor.get('digest') == image['manifestDigest'] and local_id == descriptor['digest'], 'containerd_target_mismatch')
+              require(descriptor.get('mediaType') in ('application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json', 'application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'), 'containerd_descriptor_type')
+              return {'store': 'containerd', 'id': local_id, 'descriptorDigest': descriptor['digest']}
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+              raise ValidationError('registry_redirect_refused')
+
+
+
+          class SafeRegistryRedirect(urllib.request.HTTPRedirectHandler):
+            max_redirections = 3
+            max_repeats = 2
+
+            def redirect_request(self, request, fp, code, message, headers, new_url):
+              try:
+                parsed = urllib.parse.urlsplit(new_url)
+                source = urllib.parse.urlsplit(request.full_url)
+                clean_path = urllib.parse.unquote(parsed.path)
+                require(len(new_url) <= 8192 and len(parsed.path) <= 4096, 'registry_redirect_refused')
+                require(not re.search(r'[\x00-\x20\x7f]', new_url + clean_path), 'registry_redirect_refused')
+                require(parsed.scheme == 'https' and parsed.port in (None, 443), 'registry_redirect_refused')
+                require(parsed.username is None and parsed.password is None and not parsed.fragment, 'registry_redirect_refused')
+                require(source.scheme == 'https' and source.hostname in ('ghcr.io', 'pkg-containers.githubusercontent.com'), 'registry_redirect_refused')
+                require(parsed.hostname in ('ghcr.io', 'pkg-containers.githubusercontent.com'), 'registry_redirect_refused')
+                require(not any(part in ('.', '..') for part in clean_path.split('/')), 'registry_redirect_refused')
+                require(request.get_method() in ('GET', 'HEAD'), 'registry_redirect_refused')
+              except (ValueError, TypeError):
+                raise ValidationError('registry_redirect_refused') from None
+              redirected = super().redirect_request(request, fp, code, message, headers, new_url)
+              if redirected and parsed.hostname != 'ghcr.io':
+                for name in ('Authorization', 'Proxy-authorization', 'Cookie', 'Referer'):
+                  redirected.remove_header(name)
+              return redirected
+
+
+          PY
+          chmod 600 "$RUNNER_TEMP/atlas-pr154-image-proof.py"
+
       - name: Pull digest and boot isolated exact image with PostgreSQL 18
         shell: bash
         env:
@@ -388,7 +467,7 @@ jobs:
           BUILT_IMAGE_TAG: ${{ needs.docker-build.outputs.image_tag }}
         run: |
           python3 - <<'PY'
-          """PROPOSAL ONLY. Exact existing PR image boot; no image build or release."""
+          """Exact existing PR image boot; no image build or release."""
           import base64
           import datetime
           import hashlib
@@ -401,6 +480,7 @@ jobs:
           import shutil
           import subprocess
           import tempfile
+          import runpy
           import time
           import urllib.parse
           import urllib.request
@@ -424,17 +504,9 @@ jobs:
           SELECT count(*) FROM reqlog.ensure_partitions(3);
           """
 
-          class ValidationError(Exception):
-            pass
-
-
-          def require(condition, code):
-            if not condition:
-              raise ValidationError(code)
-
-
-          def sha(value):
-            return 'sha256:' + hashlib.sha256(value).hexdigest()
+          proof = runpy.run_path(os.path.join(os.environ['RUNNER_TEMP'], 'atlas-pr154-image-proof.py'))
+          ValidationError, require, sha = (proof[k] for k in ('ValidationError', 'require', 'sha'))
+          saved_config_digest, store_identity = (proof[k] for k in ('saved_config_digest', 'store_identity'))
 
 
           def validate_event(event, env, checkout, parents, built_tag):
@@ -493,36 +565,7 @@ jobs:
             return result
 
 
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-              raise ValidationError('registry_redirect_refused')
-
-
-
-          class SafeRegistryRedirect(urllib.request.HTTPRedirectHandler):
-            max_redirections = 3
-            max_repeats = 2
-
-            def redirect_request(self, request, fp, code, message, headers, new_url):
-              try:
-                parsed = urllib.parse.urlsplit(new_url)
-                source = urllib.parse.urlsplit(request.full_url)
-                clean_path = urllib.parse.unquote(parsed.path)
-                require(len(new_url) <= 8192 and len(parsed.path) <= 4096, 'registry_redirect_refused')
-                require(not re.search(r'[\x00-\x20\x7f]', new_url + clean_path), 'registry_redirect_refused')
-                require(parsed.scheme == 'https' and parsed.port in (None, 443), 'registry_redirect_refused')
-                require(parsed.username is None and parsed.password is None and not parsed.fragment, 'registry_redirect_refused')
-                require(source.scheme == 'https' and source.hostname in ('ghcr.io', 'pkg-containers.githubusercontent.com'), 'registry_redirect_refused')
-                require(parsed.hostname in ('ghcr.io', 'pkg-containers.githubusercontent.com'), 'registry_redirect_refused')
-                require(not any(part in ('.', '..') for part in clean_path.split('/')), 'registry_redirect_refused')
-                require(request.get_method() in ('GET', 'HEAD'), 'registry_redirect_refused')
-              except (ValueError, TypeError):
-                raise ValidationError('registry_redirect_refused') from None
-              redirected = super().redirect_request(request, fp, code, message, headers, new_url)
-              if redirected and parsed.hostname != 'ghcr.io':
-                for name in ('Authorization', 'Proxy-authorization', 'Cookie', 'Referer'):
-                  redirected.remove_header(name)
-              return redirected
+          NoRedirect, SafeRegistryRedirect = (proof[k] for k in ('NoRedirect', 'SafeRegistryRedirect'))
 
 
           def registry_identity(token, actor, expected):
@@ -613,7 +656,12 @@ jobs:
               require(descriptor is None or bool(re.fullmatch(r'sha256:[0-9a-f]{64}', descriptor)), 'invalid_pulled_descriptor')
               report['dockerInspect'] = {'id': pulled_id, 'repoDigests': pulled_refs, 'descriptorDigest': descriptor,
                 'identity': safe_identity({'architecture': inspected['Architecture'], 'os': inspected['Os'], 'config': inspected['Config']}, expected)}
-              require(inspected.get('Id') == image['configDigest'], 'pulled_config_mismatch')
+              store = store_identity(inspected, image)
+              report['dockerInspect']['store'] = store['store']
+              archive = temp / 'exact-image.tar'
+              run(['docker', 'image', 'save', '--platform=linux/amd64', '-o', str(archive), app_ref], timeout=180)
+              report['image']['savedConfigDigest'] = saved_config_digest(archive, image['configDigest'])
+              archive.unlink()
               require(inspected.get('Config', {}).get('User') in ('nonroot', '65532', '65532:65532'), 'runtime_user_not_nonroot')
               require(app_ref in inspected.get('RepoDigests', []), 'pulled_digest_mismatch')
               require(safe_identity({'architecture': inspected['Architecture'], 'os': inspected['Os'], 'config': inspected['Config']}, expected) == image['identity'], 'pulled_identity_mismatch')
@@ -660,7 +708,9 @@ jobs:
               app_env.chmod(0o600)
               run(['docker', 'run', '-d', '--name', app, '--label', label, '--network', network, '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory', '512m', '--pids-limit', '256', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m', '--env-file', str(app_env), '-p', '127.0.0.1::3100', app_ref])
               container = json.loads(run(['docker', 'container', 'inspect', app]))[0]
-              require(container.get('Image') == image['configDigest'], 'running_image_mismatch')
+              require(container.get('Image') == pulled_id and container.get('Config', {}).get('Image') == app_ref, 'running_image_mismatch')
+              running_descriptor = container.get('ImageManifestDescriptor')
+              require(running_descriptor is None or isinstance(running_descriptor, dict) and running_descriptor.get('digest') == image['platformDigest'], 'running_manifest_mismatch')
               require(set(container.get('NetworkSettings', {}).get('Networks', {})) == {network}, 'extra_container_network')
               bindings = container.get('NetworkSettings', {}).get('Ports', {}).get('3100/tcp', [])
               require(len(bindings) == 1 and bindings[0].get('HostIp') == '127.0.0.1' and bindings[0].get('HostPort', '').isdigit(), 'non_loopback_binding')
@@ -749,5 +799,7 @@ jobs:
               for resource in ids(listing):
                   subprocess.run(removal+[resource], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=30)
               assert not ids(listing), 'validation cleanup incomplete'
+          from pathlib import Path
+          Path(os.environ['RUNNER_TEMP'], 'atlas-pr154-image-proof.py').unlink(missing_ok=True)
           print(json.dumps({'validationResourcesAbsent': True}))
           PY
