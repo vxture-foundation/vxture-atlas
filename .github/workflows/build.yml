@@ -605,6 +605,14 @@ jobs:
               app_ref = IMAGE + '@' + image['manifestDigest']
               run(['docker', 'pull', '--platform=linux/amd64', app_ref], timeout=180)
               inspected = json.loads(run(['docker', 'image', 'inspect', app_ref]))[0]
+              pulled_id = inspected.get('Id', '')
+              pulled_refs = inspected.get('RepoDigests', [])
+              descriptor = inspected.get('Descriptor', {}).get('digest')
+              require(bool(re.fullmatch(r'sha256:[0-9a-f]{64}', pulled_id)), 'invalid_pulled_id')
+              require(isinstance(pulled_refs, list) and all(isinstance(x, str) and re.fullmatch(re.escape(IMAGE) + r'@sha256:[0-9a-f]{64}', x) for x in pulled_refs), 'unexpected_pulled_reference')
+              require(descriptor is None or bool(re.fullmatch(r'sha256:[0-9a-f]{64}', descriptor)), 'invalid_pulled_descriptor')
+              report['dockerInspect'] = {'id': pulled_id, 'repoDigests': pulled_refs, 'descriptorDigest': descriptor,
+                'identity': safe_identity({'architecture': inspected['Architecture'], 'os': inspected['Os'], 'config': inspected['Config']}, expected)}
               require(inspected.get('Id') == image['configDigest'], 'pulled_config_mismatch')
               require(inspected.get('Config', {}).get('User') in ('nonroot', '65532', '65532:65532'), 'runtime_user_not_nonroot')
               require(app_ref in inspected.get('RepoDigests', []), 'pulled_digest_mismatch')
