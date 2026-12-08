@@ -703,15 +703,24 @@ jobs:
               role = run(['docker', 'exec', '-i', db, 'sh', '-c', 'PGPASSWORD="$VALIDATION_SVC_PASSWORD" exec psql -h 127.0.0.1 -U atlas_svc -d atlas_validation -qAt -v ON_ERROR_STOP=1'], data=role_sql).decode().strip()
               require(role == 't', 'service_role_or_fixture_failed')
               report['database'] = {'major': 18, 'runtimeRole': 'atlas_svc', 'superuser': False, 'ddlFilesApplied': len(ddl), 'syntheticActiveModels': 1, 'providerKeys': 0, 'operationsOutboxRows': 0, 'persistentVolume': False}
+              report['stage'] = 'app_start'
               app_env = temp / 'app.env'
               app_env.write_text('\n'.join(['NODE_ENV=production', 'PORT=3100', 'DEPLOY_STAGE=dev', 'DATABASE_URL=postgresql://atlas_svc:' + svc_password + '@db:5432/' + DATABASE, 'OIDC_ISSUER=http://127.0.0.1:1/disabled', 'S2S_AUDIENCE=atlas', 'HEALTH_PROBES_ENABLED=false', 'OPERATIONS_EXECUTION_ENABLED=false', 'PLATFORM_API_URL=http://127.0.0.1:1/disabled']) + '\n')
               app_env.chmod(0o600)
               run(['docker', 'run', '-d', '--name', app, '--label', label, '--network', network, '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory', '512m', '--pids-limit', '256', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m', '--env-file', str(app_env), '-p', '127.0.0.1::3100', app_ref])
               container = json.loads(run(['docker', 'container', 'inspect', app]))[0]
+              report['stage'] = 'app_metadata'
+              state = container.get('State') or {}
+              ports = (container.get('NetworkSettings') or {}).get('Ports')
+              port = ports.get('3100/tcp') if isinstance(ports, dict) else None
+              report['appContainer'] = {'state': state.get('Status') if state.get('Status') in ('running', 'exited', 'created', 'dead', 'restarting') else 'unavailable',
+                'exitCode': state.get('ExitCode') if type(state.get('ExitCode')) is int and 0 <= state['ExitCode'] <= 255 else None,
+                'portValueType': 'null' if port is None else 'list' if isinstance(port, list) else 'other', 'portCount': len(port) if isinstance(port, list) else None}
               require(container.get('Image') == pulled_id and container.get('Config', {}).get('Image') == app_ref, 'running_image_mismatch')
               running_descriptor = container.get('ImageManifestDescriptor')
               require(running_descriptor is None or isinstance(running_descriptor, dict) and running_descriptor.get('digest') == image['platformDigest'], 'running_manifest_mismatch')
               require(set(container.get('NetworkSettings', {}).get('Networks', {})) == {network}, 'extra_container_network')
+              report['stage'] = 'app_published_port'
               bindings = container.get('NetworkSettings', {}).get('Ports', {}).get('3100/tcp', [])
               require(len(bindings) == 1 and bindings[0].get('HostIp') == '127.0.0.1' and bindings[0].get('HostPort', '').isdigit(), 'non_loopback_binding')
               base = 'http://127.0.0.1:' + bindings[0]['HostPort']
@@ -742,6 +751,7 @@ jobs:
               report['isolation'] = {'internalNetwork': True, 'onlyPublishedAddress': '127.0.0.1', 'platformOrProviderSecretsInjected': False, 'externalNetworkAttached': False, 'appImageRebuilt': False, 'modelCallRequested': False}
               report['passed'] = True
             except Exception as error:
+              report['failureKind'] = type(error).__name__ if type(error).__name__ in ('ValidationError', 'TypeError', 'ValueError', 'KeyError', 'AttributeError', 'OSError') else 'OtherError'
               code = str(error) if isinstance(error, ValidationError) else 'validation_failed'
               report['failureCode'] = code if re.fullmatch('[a-z_]{1,64}', code) else 'validation_failed'
             finally:
