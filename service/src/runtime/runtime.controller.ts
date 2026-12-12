@@ -147,7 +147,7 @@ export class ModelRuntimeController {
     if (res.destroyed) onClose();
     try {
       const attempt = req.headers?.["x-vxture-transport-attempt"];
-      if (attempt !== undefined && (typeof attempt !== "string" || !isUuid(attempt))) throw new HttpException("LIFECYCLE_ID_INVALID", HttpStatus.BAD_REQUEST);
+      if (attempt !== undefined && (typeof attempt !== "string" || !isUuid(attempt))) throw new ModelRuntimeException(400, "CALL_LIFECYCLE_INVALID", "Call lifecycle identity invalid");
       const response = attempt === undefined ? await this.runtime.chat(body, req.s2sAuth, abort.signal)
         : await this.runtime.chat(body, req.s2sAuth, abort.signal, attempt);
       if (!abort.signal.aborted) res.json(response satisfies ChatResponse);
