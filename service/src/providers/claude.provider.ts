@@ -169,6 +169,7 @@ export class ClaudeProvider extends BaseProvider {
       buildClaudeBody(request, false, wire),
       request.signal,
       "whole_response",
+      request.onFetchStarted,
     );
 
     /* `thinking` / `redacted_thinking` 块整组留下来（TD-046 已修）。

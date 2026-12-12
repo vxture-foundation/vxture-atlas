@@ -268,12 +268,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   try {
     baselineSql = readFileSync(DDL, "utf8");
     prismaText = readFileSync(PRISMA, "utf8");
-    ddl = ddlTables(baselineSql);
     prisma = prismaTables(prismaText);
     incrSources = readdirSync(INCR_DIR)
       .filter((f) => f.endsWith(".sql"))
       .sort()
       .map((f) => readFileSync(`${INCR_DIR}/${f}`, "utf8"));
+    ddl = ddlTables([baselineSql, ...incrSources].join("\n"));
   } catch (e) {
     console.error(`[data-architecture] input failure: ${e.message}`);
     process.exit(1);
@@ -336,7 +336,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   // `deploy.sh verify` all stay green through it. Nothing else in the pipeline
   // can see this: CI has no database, and every reqlog/audit test mocks Prisma.
   const ddlCols = new Set([
-    ...baselineTableColumns(baselineSql),
+    ...[baselineSql, ...incrSources].flatMap(sql => [...baselineTableColumns(sql)]),
     ...incrementallyAddedColumns(incrSources),
   ]);
   const prismaCols = prismaColumns(prismaText);

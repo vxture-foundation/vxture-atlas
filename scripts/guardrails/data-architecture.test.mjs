@@ -6,6 +6,7 @@
  * @author AI-Generated
  * @date 2026-10-21
  */
+import "./data-architecture-increments.test.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";

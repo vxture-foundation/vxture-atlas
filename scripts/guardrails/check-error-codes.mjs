@@ -42,6 +42,7 @@ const STRICT = process.argv.includes("--strict");
 // declared" would have declared four live codes dead.
 const CONSUMPTION_DIRS = [
   "runtime",
+  "lifecycle",
   "registry",
   "embedding",
   "rerank",

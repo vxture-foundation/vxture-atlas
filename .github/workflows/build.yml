@@ -357,16 +357,17 @@ jobs:
             retag "$repo"
           done
 
-  # One authorized internal PR only. Reuses the existing job's exact merge image.
+  # Two explicitly scoped internal AI05 PRs. Reuse each job's exact merge image.
   # No production environment, deploy secrets, rebuild, or outbound model calls.
-  pr154-isolated-image-validation:
-    name: pr154-isolated-image-validation
+  ai05-isolated-image-validation:
+    name: ai05-isolated-image-validation
     needs: docker-build
     if: >-
-      ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 154 &&
+      ${{ github.event_name == 'pull_request' &&
+          ((github.event.pull_request.number == 154 && github.event.pull_request.head.ref == 'codex/ai05-atlas-nonstream-cancel') ||
+           (github.event.pull_request.number == 156 && github.event.pull_request.head.ref == 'codex/ai05c-call-lifecycle')) &&
           github.repository == 'vxture-foundation/vxture-atlas' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          github.event.pull_request.head.ref == 'codex/ai05-atlas-nonstream-cancel' &&
           github.event.pull_request.base.ref == 'main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -384,7 +385,7 @@ jobs:
       - name: Prepare local-only exact config byte proof
         shell: bash
         run: |
-          cat > "$RUNNER_TEMP/atlas-pr154-image-proof.py" <<'PY'
+          cat > "$RUNNER_TEMP/atlas-ai05-image-proof.py" <<'PY'
           import hashlib, json, pathlib, re, tarfile, urllib.parse, urllib.request
 
           class ValidationError(Exception):
@@ -492,7 +493,7 @@ jobs:
               return result
 
           PY
-          chmod 600 "$RUNNER_TEMP/atlas-pr154-image-proof.py"
+          chmod 600 "$RUNNER_TEMP/atlas-ai05-image-proof.py"
 
       - name: Pull digest and boot isolated exact image with PostgreSQL 18
         shell: bash
@@ -521,8 +522,11 @@ jobs:
 
           REPOSITORY = 'vxture-foundation/vxture-atlas'
           REPOSITORY_ID = 1341323736
-          PR_NUMBER = 154
-          HEAD_BRANCH = 'codex/ai05-atlas-nonstream-cancel'
+          PR_NUMBER = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('number')
+          ALLOWED_PRS = {154: ('codex/ai05-atlas-nonstream-cancel', 16), 156: ('codex/ai05c-call-lifecycle', 17)}
+          if PR_NUMBER not in ALLOWED_PRS:
+            raise ValueError('unapproved_image_validation_pr')
+          HEAD_BRANCH, DDL_COUNT = ALLOWED_PRS[PR_NUMBER]
           IMAGE = 'ghcr.io/vxture-foundation/atlas-app'
           REGISTRY_REPOSITORY = 'vxture-foundation/atlas-app'
           DATABASE = 'atlas_validation'
@@ -538,7 +542,7 @@ jobs:
           SELECT count(*) FROM reqlog.ensure_partitions(3);
           """
 
-          proof = runpy.run_path(os.path.join(os.environ['RUNNER_TEMP'], 'atlas-pr154-image-proof.py'))
+          proof = runpy.run_path(os.path.join(os.environ['RUNNER_TEMP'], 'atlas-ai05-image-proof.py'))
           ValidationError, require, sha = (proof[k] for k in ('ValidationError', 'require', 'sha'))
           saved_config_digest, store_identity, probe_http = (proof[k] for k in ('saved_config_digest', 'store_identity', 'probe_http'))
 
@@ -560,7 +564,7 @@ jobs:
             head = pr.get('head', {}).get('sha', '')
             base = pr.get('base', {}).get('sha', '')
             require(all(isinstance(x, str) and re.fullmatch('[0-9a-f]{40}', x) for x in (merge, head, base)), 'invalid_sha')
-            require(env.get('GITHUB_REF') == 'refs/pull/154/merge', 'ref_mismatch')
+            require(env.get('GITHUB_REF') == 'refs/pull/' + str(PR_NUMBER) + '/merge', 'ref_mismatch')
             require(checkout == merge and parents == [base, head], 'merge_parent_mismatch')
             require(built_tag == 'sha-' + merge[:7], 'built_tag_mismatch')
             return {'pr': PR_NUMBER, 'headSha': head, 'baseSha': base, 'mergeSha': merge, 'imageTag': built_tag}
@@ -623,7 +627,7 @@ jobs:
 
             accept = ','.join(['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json', 'application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'])
             manifest, digest = fetch('manifests/' + expected['imageTag'], accept)
-            _, alias_digest = fetch('manifests/pr-154', accept)
+            _, alias_digest = fetch('manifests/pr-' + str(PR_NUMBER), accept)
             require(digest == alias_digest, 'pr_tag_substitution')
             platform_digest = digest
             if 'manifests' in manifest:
@@ -650,16 +654,16 @@ jobs:
 
 
           def main():
-            report = {'scope': 'PR154 exact existing image boot on ephemeral runner; no rebuild, deployment or model call', 'passed': False, 'rawLogsPrintedOrStored': False}
-            temp = pathlib.Path(tempfile.mkdtemp(prefix='atlas-pr154-', dir=os.environ['RUNNER_TEMP']))
+            report = {'scope': 'PR' + str(PR_NUMBER) + ' exact existing image boot on ephemeral runner; no rebuild, deployment or model call', 'passed': False, 'rawLogsPrintedOrStored': False}
+            temp = pathlib.Path(tempfile.mkdtemp(prefix='atlas-ai05-', dir=os.environ['RUNNER_TEMP']))
             os.chmod(temp, 0o700)
             suffix = secrets.token_hex(6)
-            network, db, app = ('atlas-pr154-' + suffix + '-' + x for x in ('net', 'db', 'app'))
+            network, db, app = ('atlas-ai05-' + suffix + '-' + x for x in ('net', 'db', 'app'))
             cleanup_ok = True
             run_id = os.environ.get('GITHUB_RUN_ID', '')
             attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '')
             require(run_id.isdigit() and attempt.isdigit(), 'invalid_run_identity')
-            label = 'atlas.pr154.validation-run=' + run_id + '-' + attempt
+            label = 'atlas.ai05.validation-run=' + run_id + '-' + attempt
             def interrupted(_signum, _frame):
               raise ValidationError('validation_cancelled')
             signal.signal(signal.SIGTERM, interrupted)
@@ -727,7 +731,7 @@ jobs:
                   time.sleep(1)
               ddl_root = pathlib.Path('deploy/database/ddl')
               ddl = [ddl_root / n for n in ('00_baseline.sql', '97_service_role.sql', '98_column_locks.sql')] + sorted((ddl_root / 'incr').glob('*.sql'))
-              require(len(ddl) == 16 and all(p.is_file() and not p.is_symlink() for p in ddl), 'ddl_inventory_changed')
+              require(len(ddl) == DDL_COUNT and all(p.is_file() and not p.is_symlink() for p in ddl), 'ddl_inventory_changed')
               report['ddl'] = [{'path': str(p), 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in ddl]
               psql = ['docker', 'exec', '-i', db, 'psql', '-q', '-U', 'postgres', '-d', DATABASE, '-v', 'ON_ERROR_STOP=1']
               for path in ddl:
@@ -810,7 +814,7 @@ jobs:
               safe = json.dumps(report, indent=2)
               print(safe)
               with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-                summary.write('### PR154 isolated exact image validation\n\n```json\n' + safe + '\n```\n')
+                summary.write('### PR' + str(PR_NUMBER) + ' isolated exact image validation\n\n```json\n' + safe + '\n```\n')
             return 0 if report['passed'] else 1
 
 
@@ -829,7 +833,7 @@ jobs:
           run_id = os.environ['GITHUB_RUN_ID']
           attempt = os.environ['GITHUB_RUN_ATTEMPT']
           assert run_id.isdigit() and attempt.isdigit()
-          marker = 'atlas.pr154.validation-run=' + run_id + '-' + attempt
+          marker = 'atlas.ai05.validation-run=' + run_id + '-' + attempt
           def ids(args):
               p = subprocess.run(args, capture_output=True, text=True, check=True, timeout=20)
               rows = p.stdout.split()
@@ -843,6 +847,6 @@ jobs:
                   subprocess.run(removal+[resource], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=30)
               assert not ids(listing), 'validation cleanup incomplete'
           from pathlib import Path
-          Path(os.environ['RUNNER_TEMP'], 'atlas-pr154-image-proof.py').unlink(missing_ok=True)
+          Path(os.environ['RUNNER_TEMP'], 'atlas-ai05-image-proof.py').unlink(missing_ok=True)
           print(json.dumps({'validationResourcesAbsent': True}))
           PY

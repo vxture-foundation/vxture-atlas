@@ -499,6 +499,8 @@ export interface ProviderRerankResponse {
 }
 
 export interface ProviderChatRequest {
+  /** Local metadata callback just before adapter fetch. Never serialized. */
+  onFetchStarted?: () => Promise<void>;
   endpointUrl: string;
   apiKey: string;
   modelCode: string;

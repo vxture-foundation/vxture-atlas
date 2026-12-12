@@ -1,3 +1,5 @@
+import { LifecycleObservationError } from "../providers/base.provider";
+import { CallLifecycleService, type CallIdentity } from "../lifecycle/call-lifecycle.service";
 import { endUserAttribution } from "./end-user-attribution";
 import { HttpStatus, Inject, Injectable, Logger,Optional } from "@nestjs/common";
 import {OperationsService} from "../operations/operations.service";
@@ -216,6 +218,7 @@ export class ModelRuntimeService {
     private readonly rateLimiter: ModelRateLimiterService,
     @Optional() @Inject(OperationsService)
     private readonly operations: OperationsService = new OperationsService(),
+    @Optional() @Inject(CallLifecycleService) private readonly lifecycle: CallLifecycleService = new CallLifecycleService(),
   ) {}
 
   private readonly resolveManagedKey = (
@@ -223,10 +226,29 @@ export class ModelRuntimeService {
     keyAlias: string,
   ): Promise<string | null> => this.providerKeys.resolveKey(providerCode, keyAlias);
 
-  async chat(
+  async chat(request: ChatRequest, auth?: S2sAuthContext, signal?: AbortSignal, transportAttemptId?: string): Promise<ChatResponse> {
+    if (!transportAttemptId) return this.chatTracked(request, auth, signal);
+    const identity = this.lifecycle.identity(auth, request.taskId, request.requestId, transportAttemptId);
+    await this.lifecycle.open(identity);
+    try {
+      const response = await this.chatTracked(request, auth, signal, identity);
+      await this.lifecycle.close(identity, "succeeded");
+      return response;
+    } catch (error) {
+      if (signal?.aborted) await this.lifecycle.event(identity, "aborted");
+      await this.lifecycle.close(identity, signal?.aborted ? "aborted" : "failed");
+      throw error;
+    }
+  }
+  /** Same-owner metadata read, with no operator-token or service-mode widening. */
+  async callLifecycle(auth: S2sAuthContext | undefined, taskId: unknown, requestId: unknown, transportAttemptId: unknown) {
+    return this.lifecycle.read(this.lifecycle.identity(auth, taskId, requestId, transportAttemptId));
+  }
+  private async chatTracked(
     request: ChatRequest,
     auth?: S2sAuthContext,
     signal?: AbortSignal,
+    lifecycle?: CallIdentity,
   ): Promise<ChatResponse> {
     request=this.operationsRequest(request,auth);
     const ctx = await this.beginChatRequest(request, auth, "model_runtime_request_start", false);
@@ -269,10 +291,13 @@ export class ModelRuntimeService {
           signal?.throwIfAborted();
           this.logAttempt(ctx, model, fallbackAttempt, "model_runtime_provider_start", "started");
           upstreamStarted=true;
-          const providerResponse = await provider.chat(
-            this.buildUpstreamRequest(model, outputCap===undefined ? request : {...request,maxTokens:outputCap}, apiKey, upstreamSignal),
-          );
+          if (lifecycle) await this.lifecycle.event(lifecycle, "provider_dispatch", fallbackAttempt, model.modelCode, model.provider);
+          signal?.throwIfAborted();
+          const upstreamRequest = this.buildUpstreamRequest(model, outputCap===undefined ? request : {...request,maxTokens:outputCap}, apiKey, upstreamSignal);
+          if (lifecycle) upstreamRequest.onFetchStarted = () => this.lifecycle.event(lifecycle, "adapter_fetch_started", fallbackAttempt, model.modelCode, model.provider);
+          const providerResponse = await provider.chat(upstreamRequest);
           providerCompleted = true;
+
           if(operation) {
             operationFinalized=true;
             await this.operations.finish(operation,new Date(startedAt),"succeeded",providerResponse.usageReported===false ? undefined : providerResponse,providerResponse.upstream);
@@ -311,6 +336,7 @@ export class ModelRuntimeService {
             { latencyMs, totalTokens: providerResponse.totalTokens },
           );
 
+          if (lifecycle) await this.lifecycle.event(lifecycle, "provider_returned", fallbackAttempt, model.modelCode, model.provider);
           return {
             id: requestId,
             modelCode: model.modelCode,
@@ -349,6 +375,11 @@ export class ModelRuntimeService {
               ? {...measured,promptTokens:measured.promptTokens,completionTokens:measured.completionTokens,totalTokens:measured.totalTokens} : undefined;
             await this.operations.finish(operation,new Date(startedAt),clientAborted ? "cancelled" : "failed",complete,upstreamFromError(error));
           }
+          if (error instanceof LifecycleObservationError || error instanceof ModelRuntimeException && error.code === "CALL_LIFECYCLE_UNAVAILABLE") {
+            const refused = new ModelRuntimeException(503, "CALL_LIFECYCLE_UNAVAILABLE", "Call observation is unavailable", {requestId});
+            await this.recordAttemptFailure(ctx,model,fallbackAttempt,{error:refused,latencyMs:Date.now()-startedAt,startedAt});
+            throw refused; // An already dispatched unknown call must not trigger fallback.
+          }
           if (clientAborted) {
             const cancelled = new ModelRuntimeException(
               HttpStatus.BAD_REQUEST,
@@ -383,6 +414,7 @@ export class ModelRuntimeService {
               "model_runtime_provider_failed",
             ),
           );
+          if (lifecycle) await this.lifecycle.event(lifecycle, "provider_failed", fallbackAttempt, model.modelCode, model.provider);
         } finally {
           // 无论这个 candidate 有没有配限流策略、有没有真的 acquire 过,
           // release 都是安全的空操作 - 见 ModelRateLimiterService.releaseConcurrency。

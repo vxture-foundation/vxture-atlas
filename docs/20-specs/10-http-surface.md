@@ -15,12 +15,57 @@ issuer/JWKS).
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/v1/chat` | Generation; `stream:true` for SSE |
+| POST | `/v1/chat` | Generation; `stream:true` for SSE. Optional non-streaming lifecycle header below |
+| GET | `/v1/calls/lifecycle` | Exact OBO owner observation by `taskId`, `requestId`, `transportAttemptId`; private/no-store |
 | GET | `/v1/models` | `?scope=caller` lists the caller's authorized direct-call models. `?tenantId=` filters to that tenant's granted models. Rows carry `modelType`, `behaviorVersion` (see below), `state` (`active`/`deprecated`/`inactive`) and `deprecatedAt` |
 | GET | `/v1/endpoints` | The entry points THIS CALLER holds. Product comes from `act.sub` on the verified token, never a query parameter. `?applicationId=`/`?applicationType=` narrow to the same scope a call would use |
 | POST | `/v1/embed` | A1 embedding - Zhipu only, other providers 501 |
 | POST | `/v1/rerank` | A3 rerank - Zhipu only, other providers 501 |
 | POST | `/v1/parse` | A2 parse - implemented on any OpenAI-compatible model with `config.supportsVision`; no vision model is registered yet, so it answers an in-contract `501 MODEL_NOT_IMPLEMENTED` (TD-003/TD-019) |
+
+### Explicit non-streaming call observation
+
+`POST /v1/chat` may carry `x-vxture-transport-attempt: <UUID>`. It is an
+identity for this HTTP attempt, separate from the existing logical `requestId`
+(SHA256). Every retry must use a new attempt UUID while retaining the logical
+metering key. Reusing an attempt is refused, including for the original owner;
+read its existing state instead. Requests without the header keep their prior
+behavior. `stream:true` with this header is refused before inference.
+
+Tracked calls require verified OBO claims with product, tenant, workspace and
+end-user subject. Service and operator credentials cannot opt into or read this
+surface. `GET /v1/calls/lifecycle?taskId=...&requestId=...&transportAttemptId=...`
+requires all three fields and the exact same four verified claim fields.
+Caller headers/query fields cannot supply or override tenancy. Unknown filters
+are refused. Foreign or absent observations return the same not-found response.
+
+The response contains the three opaque IDs, state (`running`, `succeeded`,
+`failed`, `aborted`), sequence, timestamps and bounded safe events:
+`received`, `provider_dispatch`, `adapter_fetch_started`, `provider_returned`,
+`provider_failed`, `aborted`. Provider route codes and candidate ordinal may
+accompany a phase. `provider_dispatch` precedes the adapter call;
+`adapter_fetch_started` is written only after `fetch` was invoked. Neither is
+proof a remote supplier accepted cancellation. `remoteStopAcknowledged` is
+always `unknown`; no remote acknowledgement is inferred from a closed socket.
+No prompts, answers, arguments, URLs, credentials or raw errors appear here.
+
+Errors use the normal runtime envelope. `CALL_LIFECYCLE_INVALID` (400),
+`CALL_LIFECYCLE_DENIED` (403), `CALL_LIFECYCLE_NOT_FOUND` (404),
+`CALL_LIFECYCLE_ATTEMPT_USED` (409), `CALL_LIFECYCLE_UNAVAILABLE` (503) are all
+non-retryable. The last code may follow an actual paid dispatch: it aborts that
+transport, records unknown failure usage once, and does not trigger model
+fallback or an unattended HTTP retry. Usage already reported by a completed
+provider is accounted before observation completion. Missing usage is unknown.
+
+Each row stores at most128events/65536bytes. Terminal event arrays older than
+30days become eligible for opportunistic cleanup: the next new tracked call
+reclaims at most100rows using a fixed owner function and SKIP LOCKED. With no
+traffic this is not a wall-clock expiry guarantee. Immutable opaque identity,
+sequence and terminal tombstones remain so an old attempt cannot be reused.
+This metadata is separate from the existing six-month partitioned reqlog and
+platform financial metering; no financial record is removed by event cleanup.
+Application-role DELETE and identity updates are denied. A crash may leave an
+unknown running row; this surface does not invent a terminal state.
 
 **Every list endpoint that takes filters refuses a query parameter it does not
 recognise** (400) rather than ignoring it. Nest binds only the parameters a

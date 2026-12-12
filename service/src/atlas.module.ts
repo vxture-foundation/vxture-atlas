@@ -1,3 +1,4 @@
+import { CallLifecycleService } from "./lifecycle/call-lifecycle.service";
 import { prisma } from "./prisma";
 import {OperationsService} from "./operations/operations.service";
 import { ProductGrantPolicyController } from "./governance/product-grant-policy.controller";
@@ -119,6 +120,7 @@ import { AuditMiddleware } from "./audit/audit.middleware";
     GatewayApiKeyService,
     GatewayApiKeyRepository,
     ObservabilityService,
+    CallLifecycleService,
     AuditService,
     AuditMiddleware,
     ServiceHealthService,

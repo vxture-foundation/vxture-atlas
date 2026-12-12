@@ -4,6 +4,25 @@ What is done and what is left. Status only - no progress narrative; the
 reasoning behind a design lives in `docs/30-design/`, the reasoning behind a
 deferral in `docs/60-operations/10-tech-debt.md`.
 
+## AI05-C cancellation observation candidate (2026-12-12)
+
+Consumer: Yucer `vxture/vx-agent-yucer`, workplan186. Companion scope in this
+repository is call lifecycle observation only; no platform release or new
+provider probes. Current production staysv0.10.4/a70b4daa.
+
+- [x] Optional tracked non-streaming chat header and fully scoped OBO read API
+- [x] Actual adapter fetch dispatch fact, separate logical/transport/candidate IDs
+- [x] Fail closed without fallback or unattended HTTP retry after observer failure
+- [x] DDL/Prisma sidecar, bounded event metadata and fixed retention cleanup
+- [x] Local signed-token HTTP, real socket cancellation and service-role PG tests
+- [x] Meaningful regression RED proof with exact candidate bytes restored
+- [x] Final affected checks and required local audit (four dimensions, no findings)
+- [x] Native PG18 semantic comparison:23models/329DDLcolumns, no drift
+- [ ] Isolated Docker startup: daemon works; official image pulls unfinished, bounded retry timed out
+- [ ] Independent review, PR and exact-head/main original CI/actual quality gate
+- [ ] Normalrelease workflow, owner production approval and live verification
+- [ ] One bounded real cancellation sample and explicit recovery in Yucer
+
 ## Done
 
 - [x] Governance base - root files, secret hygiene, SCA gate, docs skeleton,
