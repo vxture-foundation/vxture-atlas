@@ -652,3 +652,20 @@ model OperationsOutbox {
   @@map("operations_outbox")
   @@schema("reqlog")
 }
+
+model CallLifecycle {
+  transportAttemptId String @id @map("transport_attempt_id") @db.Uuid
+  requestId String @map("request_id") @db.VarChar(64)
+  taskId String @map("task_id") @db.VarChar(128)
+  tenantId String @map("tenant_id") @db.VarChar(128)
+  workspaceId String @map("workspace_id") @db.VarChar(128)
+  productCode String @map("product_code") @db.VarChar(64)
+  actorSub String @map("actor_sub") @db.VarChar(128)
+  state String @default("running") @db.VarChar(16)
+  events Json @default("[]") @db.JsonB
+  sequence Int @default(0)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  finishedAt DateTime? @map("finished_at") @db.Timestamptz(6)
+  @@map("call_lifecycle")
+  @@schema("reqlog")
+}

@@ -23,6 +23,7 @@ pnpm type-check:all
 
 | Module | Holds | Status |
 |---|---|---|
+| `lifecycle/` | shared PG sidecar for explicitly tracked non-streaming chat; same-owner OBO reads and bounded dispatch facts | AI05-C local candidate, not released |
 | `runtime/` | chat pipeline, `/healthz` / `/readyz` (status changes logged), metrics, `/status`, registry admin service, API-key resolution, the shared S2S provider helper | complete |
 | `runtime/guards/` | `S2sAuthGuard` (data plane), `OperatorAuthGuard` (capability plane), `InternalDiagnosticsGuard` | complete; no step-up guard - the step-up criterion and ceremony are platform's (#165) |
 | `registry/` | provider/model/grant/price-rule/policy reads, grant and task-profile resolution, reqlog usage rollups | complete |

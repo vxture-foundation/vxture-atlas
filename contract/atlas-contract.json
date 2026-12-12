@@ -1,5 +1,5 @@
 {
-  "fingerprint": "c1-ccd1b2cb48f8",
+  "fingerprint": "c1-e58fd68068f7",
   "errorCodes": [
     {
       "code": "APPLICATION_ID_REQUIRED",
@@ -15,6 +15,26 @@
     },
     {
       "code": "AUTH_ISSUER_NOT_CONFIGURED",
+      "retryable": false
+    },
+    {
+      "code": "CALL_LIFECYCLE_ATTEMPT_USED",
+      "retryable": false
+    },
+    {
+      "code": "CALL_LIFECYCLE_DENIED",
+      "retryable": false
+    },
+    {
+      "code": "CALL_LIFECYCLE_INVALID",
+      "retryable": false
+    },
+    {
+      "code": "CALL_LIFECYCLE_NOT_FOUND",
+      "retryable": false
+    },
+    {
+      "code": "CALL_LIFECYCLE_UNAVAILABLE",
       "retryable": false
     },
     {

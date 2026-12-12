@@ -49,6 +49,11 @@ export type ModelRuntimeErrorCode =
   | "RATE_LIMITED"
   // --- upstream ---
   | "PROVIDER_UNAVAILABLE"
+  | "CALL_LIFECYCLE_UNAVAILABLE"
+  | "CALL_LIFECYCLE_INVALID"
+  | "CALL_LIFECYCLE_DENIED"
+  | "CALL_LIFECYCLE_NOT_FOUND"
+  | "CALL_LIFECYCLE_ATTEMPT_USED"
   /** Terminal failure of a streaming exchange, delivered as an SSE error frame. */
   | "MODEL_RUNTIME_STREAM_FAILED"
   /**
@@ -205,6 +210,13 @@ const RETRYABLE: Record<ModelRuntimeErrorCode, boolean> = {
   QUOTA_EXCEEDED: false,
   RATE_LIMITED: true,
   PROVIDER_UNAVAILABLE: true,
+  // An observed request may already have reached a paid upstream. Read its
+  // exact attempt instead of automatically retrying an unknown outcome.
+  CALL_LIFECYCLE_UNAVAILABLE: false,
+  CALL_LIFECYCLE_INVALID: false,
+  CALL_LIFECYCLE_DENIED: false,
+  CALL_LIFECYCLE_NOT_FOUND: false,
+  CALL_LIFECYCLE_ATTEMPT_USED: false,
   MODEL_RUNTIME_STREAM_FAILED: true,
   UPSTREAM_FRAME_UNPARSEABLE: true,
   // The identical request is refused identically; the caller has to shrink or

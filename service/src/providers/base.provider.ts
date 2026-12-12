@@ -72,6 +72,10 @@ export function parseRetryAfterMs(value: string | null, now: number = Date.now()
   return Math.max(0, at - now);
 }
 
+export class LifecycleObservationError extends Error {
+  constructor() { super("lifecycle_observation_unavailable"); this.name="LifecycleObservationError"; }
+}
+
 export abstract class BaseProvider implements IModelProvider {
   abstract readonly providerName: string;
 
@@ -114,20 +118,34 @@ export abstract class BaseProvider implements IModelProvider {
     callerSignal?: AbortSignal,
     /** Non-streaming generation sends headers only once the answer is done. */
     wait: HeaderWait = "first_byte",
+    onFetchStarted?: () => Promise<void>,
   ): Promise<TResponse> {
     const guard = guardTimeToFirstByte(this.providerName, callerSignal, wait);
 
     let response: Response;
     try {
-      response = await fetch(url, {
+      callerSignal?.throwIfAborted();
+      const observation = new AbortController();
+      const pending = fetch(url, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           ...headers,
         },
         body: JSON.stringify(body),
-        signal: guard.signal,
+        signal: onFetchStarted ? AbortSignal.any([guard.signal, observation.signal]) : guard.signal,
       });
+      // Install a handler immediately; the fetch can reject while the durable
+      // dispatch observation is awaiting its database commit.
+      void pending.catch(() => {});
+      try { await onFetchStarted?.(); }
+      catch {
+        observation.abort();
+        await pending.catch(() => {});
+        throw new LifecycleObservationError();
+      }
+      callerSignal?.throwIfAborted();
+      response = await pending;
     } catch (error) {
       throw describeAbort(error, guard, this.providerName);
     } finally {

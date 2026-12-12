@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { CallLifecycleService, type CallIdentity, type CallPhase } from "../lifecycle/call-lifecycle.service";
 /**
  * Non-streaming cancellation crosses the real HTTP socket and provider fetch.
  * @package @atlas/service
@@ -11,12 +13,14 @@ import type { AddressInfo } from "node:net";
 import { Logger } from "@nestjs/common";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { LifecycleObservationError } from "../providers/base.provider";
 import { OpenAiCompatibleProvider } from "../providers/openai-compatible.provider";
 import { UpstreamCallFailure } from "../providers/upstream-failure";
 import { ModelRateLimiterService } from "../quota/model-rate-limiter.service";
 import type { AiModelRecord, ChatRequest, ProviderChatRequest } from "../types/runtime.types";
 import { ModelCircuitBreakerService } from "./model-circuit-breaker.service";
 import { ModelRuntimeController } from "./runtime.controller";
+import { ModelRuntimeException } from "./runtime.errors";
 import { ModelRuntimeService } from "./runtime.service";
 import type { S2sAuthContext } from "./guards/s2s-auth.guard";
 
@@ -51,7 +55,7 @@ function chatRequest(requestId: string, overrides: Partial<ChatRequest> = {}): C
   };
 }
 
-function fixture(endpointUrl = "http://127.0.0.1:1/v1") {
+function fixture(endpointUrl = "http://127.0.0.1:1/v1", lifecycle?: CallLifecycleService) {
   const model: AiModelRecord = {
     id: "primary-id", providerId: null, modelCode: "primary", modelName: "Local fixture",
     modelType: "chat", provider: "private", endpointUrl, protocol: "openai", description: null,
@@ -80,7 +84,7 @@ function fixture(endpointUrl = "http://127.0.0.1:1/v1") {
     finish: vi.fn(async (..._args: unknown[]) => undefined),
   };
   const service = new ModelRuntimeService(registry as never, router as never, quota as never,
-    keys as never, logs as never, entitlements as never, breaker, new ModelRateLimiterService(), operations as never);
+    keys as never, logs as never, entitlements as never, breaker, new ModelRateLimiterService(), operations as never, lifecycle);
   return { service, provider, fallback, quota, logs, entitlements, recordFailure, operations, reservation };
 }
 
@@ -100,7 +104,7 @@ async function close(server: Server): Promise<void> {
  * Authentication is covered by the existing authenticated HTTP suite; this
  * fixture uses no token, real database, remote provider, or production identity.
  */
-async function httpFixture(stage: "headers" | "body" | "complete" | "concurrent") {
+async function httpFixture(stage: "headers" | "body" | "complete" | "concurrent", tracked = false) {
   vi.spyOn(Logger.prototype, "log").mockImplementation(() => undefined);
   const entered = deferred();
   const upstreamClosed = deferred();
@@ -126,7 +130,14 @@ async function httpFixture(stage: "headers" | "body" | "complete" | "concurrent"
     });
   });
   const upstreamUrl = await listen(upstream);
-  const h = fixture(`${upstreamUrl}/v1`);
+  const events: {phase:CallPhase;identity:CallIdentity}[]=[];
+  const states: string[]=[];
+  const transportAttemptId=randomUUID();
+  const lifecycle = new CallLifecycleService();
+  vi.spyOn(lifecycle,"open").mockResolvedValue();
+  vi.spyOn(lifecycle,"event").mockImplementation(async(identity,phase)=>{events.push({phase,identity});});
+  vi.spyOn(lifecycle,"close").mockImplementation(async(_id,state)=>{states.push(state);});
+  const h = fixture(`${upstreamUrl}/v1`,lifecycle);
   const adapter = new OpenAiCompatibleProvider();
   h.provider.chat.mockImplementation((input) => adapter.chat(input));
   const controller = new ModelRuntimeController(h.service, {} as never);
@@ -142,7 +153,7 @@ async function httpFixture(stage: "headers" | "body" | "complete" | "concurrent"
       const response = Object.assign(res, {
         json(value: unknown): ServerResponse { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(value)); return res; },
       });
-      const pending = controller.chat(JSON.parse(input) as ChatRequest, response as never, {} as never)
+      const pending = controller.chat(JSON.parse(input) as ChatRequest, response as never, {headers:req.headers,s2sAuth:tracked ? {callerProductCode:"yucer",mode:"obo",scope:"tool:atlas",tenantId:"2a4271d4-ac9a-4fa6-b479-4f71d8e996e8",workspaceId:"workspace",userId:"alice"} : undefined} as never)
         .catch(() => { if (!res.destroyed) { res.statusCode = 500; res.end(); } })
         .finally(() => { listenerCountAfterFinish = res.listenerCount("close"); finished.resolve(); });
       inflight.push(pending);
@@ -151,7 +162,7 @@ async function httpFixture(stage: "headers" | "body" | "complete" | "concurrent"
   const base = await listen(server);
   function send(id: string) {
     const result = deferred<{ status: number | undefined; body: string }>();
-    const req = httpRequest(`${base}/v1/chat`, { method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+    const req = httpRequest(`${base}/v1/chat`, { method: "POST", headers: { "content-type": "application/json",...(tracked ? {"x-vxture-transport-attempt":transportAttemptId} : {}) } }, (res) => {
       let body = "";
       res.on("data", (part: Buffer) => { body += part.toString(); });
       res.on("end", () => result.resolve({ status: res.statusCode, body }));
@@ -161,7 +172,7 @@ async function httpFixture(stage: "headers" | "body" | "complete" | "concurrent"
     return { req, result: result.promise };
   }
   return {
-    ...h, entered, upstreamClosed, finished, send,
+    ...h, entered, upstreamClosed, finished, send, events, states, transportAttemptId,
     listenerCount: () => listenerCountAfterFinish,
     cleanup: async () => {
       await close(upstream);
@@ -172,6 +183,21 @@ async function httpFixture(stage: "headers" | "body" | "complete" | "concurrent"
 }
 
 describe("non-streaming HTTP caller cancellation", () => {
+  it("persists exact transport/provider-dispatch facts before cancellation and settles once without fallback",async()=>{
+    const h=await httpFixture("headers",true);
+    try {
+      const caller=h.send("a".repeat(64));
+      expect(await within(h.entered.promise)).toBe(true);
+      expect(h.events.map(e=>e.phase)).toEqual(["provider_dispatch","adapter_fetch_started"]);
+      expect(h.events.every(e=>e.identity.transportAttemptId===h.transportAttemptId && e.identity.actorSub==="alice" && e.identity.productCode==="yucer")).toBe(true);
+      caller.req.destroy();
+      expect(await within(h.upstreamClosed.promise)).toBe(true);expect(await within(h.finished.promise)).toBe(true);
+      expect(h.states).toEqual(["aborted"]);expect(h.events.at(-1)?.phase).toBe("aborted");
+      expect(h.fallback.chat).not.toHaveBeenCalled();expect(h.logs.record).toHaveBeenCalledOnce();
+      expect(h.logs.record.mock.calls[0]?.[0]).not.toHaveProperty("totalTokens");
+    } finally {await h.cleanup();}
+  });
+
   it.each(["headers", "body"] as const)("closes provider transport while %s are pending and records unknown usage once", async (stage) => {
     const h = await httpFixture(stage);
     try {
@@ -390,4 +416,12 @@ describe("non-streaming cancellation runtime boundaries", () => {
     expect(h.logs.record).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: "deadline", cancelledBy: "deadline" }));
     expect(h.fallback.chat).not.toHaveBeenCalled();
   });
+});
+
+it("an observer failure after dispatch records unknown usage once without provider failover or HTTP retry permission",async()=>{
+ const lifecycle=new CallLifecycleService();vi.spyOn(lifecycle,"open").mockResolvedValue();vi.spyOn(lifecycle,"event").mockResolvedValue();vi.spyOn(lifecycle,"close").mockResolvedValue();
+ const h=fixture(undefined,lifecycle);h.provider.chat.mockRejectedValue(new LifecycleObservationError());
+ const failure=await h.service.chat(chatRequest("a".repeat(64)),{callerProductCode:"yucer",mode:"obo",scope:"tool:atlas",tenantId:"2a4271d4-ac9a-4fa6-b479-4f71d8e996e8",workspaceId:"workspace",userId:"alice"},new AbortController().signal,randomUUID()).catch(error=>error);
+ expect(failure).toBeInstanceOf(ModelRuntimeException);expect((failure as ModelRuntimeException).getResponse()).toMatchObject({code:"CALL_LIFECYCLE_UNAVAILABLE",retryable:false});
+ expect(h.provider.chat).toHaveBeenCalledOnce();expect(h.fallback.chat).not.toHaveBeenCalled();expect(h.logs.record).toHaveBeenCalledOnce();expect(h.logs.record.mock.calls[0]?.[0]).not.toHaveProperty("totalTokens");
 });

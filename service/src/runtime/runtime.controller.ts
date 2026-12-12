@@ -132,6 +132,7 @@ export class ModelRuntimeController {
     @Res() res: ModelRuntimeResponse,
     @Req() req: S2sAuthenticatedRequest,
   ): Promise<void> {
+    if (body.stream && req.headers?.["x-vxture-transport-attempt"] !== undefined) throw new ModelRuntimeException(400, "CALL_LIFECYCLE_INVALID", "Tracked calls must be non-streaming");
     if (body.stream) {
       await this.streamChat(body, res, req.s2sAuth);
       return;
@@ -145,11 +146,21 @@ export class ModelRuntimeController {
     res.on?.("close", onClose);
     if (res.destroyed) onClose();
     try {
-      const response = await this.runtime.chat(body, req.s2sAuth, abort.signal);
+      const attempt = req.headers?.["x-vxture-transport-attempt"];
+      if (attempt !== undefined && (typeof attempt !== "string" || !isUuid(attempt))) throw new HttpException("LIFECYCLE_ID_INVALID", HttpStatus.BAD_REQUEST);
+      const response = attempt === undefined ? await this.runtime.chat(body, req.s2sAuth, abort.signal)
+        : await this.runtime.chat(body, req.s2sAuth, abort.signal, attempt);
       if (!abort.signal.aborted) res.json(response satisfies ChatResponse);
     } finally {
       res.off?.("close", onClose);
     }
+  }
+
+  @Get("calls/lifecycle")
+  @Header("Cache-Control", "private, no-store")
+  async callLifecycle(@Query() query: Record<string, unknown>, @Req() req: S2sAuthenticatedRequest) {
+    rejectUnknownV1Filters(query as Record<string, string>, ["taskId", "requestId", "transportAttemptId"]);
+    return this.runtime.callLifecycle(req.s2sAuth, query["taskId"], query["requestId"], query["transportAttemptId"]);
   }
 
   /**

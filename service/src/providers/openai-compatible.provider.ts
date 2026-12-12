@@ -53,6 +53,7 @@ export class OpenAiCompatibleProvider extends BaseProvider {
       buildOpenAiCompatibleBody(request, false, wire),
       request.signal,
       "whole_response",
+      request.onFetchStarted,
     );
 
     return normalizeOpenAiCompatibleResponse(this.providerName, response);
