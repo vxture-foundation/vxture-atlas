@@ -425,3 +425,10 @@ it("an observer failure after dispatch records unknown usage once without provid
  expect(failure).toBeInstanceOf(ModelRuntimeException);expect((failure as ModelRuntimeException).getResponse()).toMatchObject({code:"CALL_LIFECYCLE_UNAVAILABLE",retryable:false});
  expect(h.provider.chat).toHaveBeenCalledOnce();expect(h.fallback.chat).not.toHaveBeenCalled();expect(h.logs.record).toHaveBeenCalledOnce();expect(h.logs.record.mock.calls[0]?.[0]).not.toHaveProperty("totalTokens");
 });
+
+it("a predispatch metadata failure does not fail over or mark a supplier unhealthy",async()=>{
+ const lifecycle=new CallLifecycleService();vi.spyOn(lifecycle,"open").mockResolvedValue();vi.spyOn(lifecycle,"close").mockResolvedValue();vi.spyOn(lifecycle,"event").mockRejectedValue(new ModelRuntimeException(503,"CALL_LIFECYCLE_UNAVAILABLE","Observation unavailable"));
+ const h=fixture(undefined,lifecycle);
+ const failure=await h.service.chat(chatRequest("a".repeat(64)),{callerProductCode:"yucer",mode:"obo",scope:"tool:atlas",tenantId:"2a4271d4-ac9a-4fa6-b479-4f71d8e996e8",workspaceId:"workspace",userId:"alice"},new AbortController().signal,randomUUID()).catch(error=>error);
+ expect(failure).toBeInstanceOf(ModelRuntimeException);expect((failure as ModelRuntimeException).getResponse()).toMatchObject({code:"CALL_LIFECYCLE_UNAVAILABLE",retryable:false});expect(h.provider.chat).not.toHaveBeenCalled();expect(h.fallback.chat).not.toHaveBeenCalled();
+});

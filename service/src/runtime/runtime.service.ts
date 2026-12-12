@@ -375,7 +375,7 @@ export class ModelRuntimeService {
               ? {...measured,promptTokens:measured.promptTokens,completionTokens:measured.completionTokens,totalTokens:measured.totalTokens} : undefined;
             await this.operations.finish(operation,new Date(startedAt),clientAborted ? "cancelled" : "failed",complete,upstreamFromError(error));
           }
-          if (error instanceof LifecycleObservationError) {
+          if (error instanceof LifecycleObservationError || error instanceof ModelRuntimeException && error.code === "CALL_LIFECYCLE_UNAVAILABLE") {
             const refused = new ModelRuntimeException(503, "CALL_LIFECYCLE_UNAVAILABLE", "Call observation is unavailable", {requestId});
             await this.recordAttemptFailure(ctx,model,fallbackAttempt,{error:refused,latencyMs:Date.now()-startedAt,startedAt});
             throw refused; // An already dispatched unknown call must not trigger fallback.

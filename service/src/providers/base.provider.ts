@@ -147,6 +147,7 @@ export abstract class BaseProvider implements IModelProvider {
       callerSignal?.throwIfAborted();
       response = await pending;
     } catch (error) {
+      if (error instanceof LifecycleObservationError) throw error;
       throw describeAbort(error, guard, this.providerName);
     } finally {
       // 头部到了就解除计时 - 之后的 body 读取属于"上游在干活"，不该被误杀。

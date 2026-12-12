@@ -24,3 +24,9 @@ it("observation failure after dispatch aborts the actual fetch and cannot masque
   const stopped=new AbortController();stopped.abort();await expect(provider.send(stopped.signal,async()=>{})).rejects.toThrow();expect(entered).toHaveLength(1);
  }finally{vi.unstubAllGlobals();}
 });
+it("a concurrent upstream timeout cannot turn a dispatch-observer failure into retryable failover",async()=>{
+ vi.useFakeTimers();vi.stubGlobal("fetch",vi.fn((_url:string,init:RequestInit)=>new Promise((_r,reject)=>init.signal!.addEventListener("abort",()=>reject(init.signal!.reason),{once:true}))));
+ try {
+  await expect(new Probe().send(new AbortController().signal,async()=>{await vi.advanceTimersByTimeAsync(600001);throw Error("observation failed");})).rejects.toBeInstanceOf(LifecycleObservationError);
+ }finally{vi.useRealTimers();vi.unstubAllGlobals();}
+});
