@@ -70,6 +70,7 @@ const TRIGGERS = ["push", "pull_request", "workflow_dispatch", "workflow_call", 
  * a red go away is the one edit that defeats the check.
  */
 const PINNED_TRIGGERS = new Map([
+  ["ai05d-metering-diagnostic.yml", ["workflow_dispatch"]],
   ["build.yml", ["pull_request", "workflow_call", "workflow_dispatch"]],
   // workflow_dispatch added 2026-08-26: required-check evidence on a sha must
   // be reproducible, because a lost push event is otherwise unrecoverable.
