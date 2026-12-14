@@ -1,0 +1,83 @@
+name: ai05d-forward-diagnostic
+
+# @package @atlas/service
+# @layer Infrastructure
+# @category diagnostic
+# @author AI-Generated
+# @date 2026-12-12
+# One fixed QA task, two exact requests; no app deploy or usage replay.
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full reviewed main SHA containing the fixed diagnostic
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: ai05d-forward-diagnostic
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    name: Read-only AI05-D Atlas reconciliation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Require exact reviewed main
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_WORKER02_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          test -n "$KNOWN_HOSTS"
+      - name: Checkout exact source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Join tailnet and prepare SSH
+        uses: ./.github/actions/tailnet-ssh-connect
+        with:
+          tailscale-oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          tailscale-oauth-secret: ${{ secrets.TAILSCALE_OAUTH_CLIENT_SECRET }}
+          tailscale-tag: ${{ vars.TAILSCALE_OAUTH_CLIENT_TAG }}
+          deploy-host: ${{ secrets.DEPLOY_WORKER02_HOST }}
+          deploy-port: ${{ secrets.DEPLOY_WORKER02_PORT }}
+          deploy-ssh-key: ${{ secrets.DEPLOY_WORKER02_SSH_KEY }}
+          deploy-ssh-passphrase: ${{ secrets.DEPLOY_WORKER02_SSH_KEY_PASSPHRASE }}
+          deploy-known-hosts: ${{ secrets.DEPLOY_WORKER02_KNOWN_HOSTS }}
+      - name: Stage and run only the fixed read-only diagnostic
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_WORKER02_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_WORKER02_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_WORKER02_PORT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          port="${DEPLOY_PORT:-22}"
+          opts=(-i ~/.ssh/deploy_key -p "$port" -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=30)
+          stage="/tmp/atlas-ai05d-forward-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          digest="$(sha256sum scripts/ops/ai05d-forward-metering-readonly.sh | cut -d' ' -f1)"
+          [[ "$stage" =~ ^/tmp/atlas-ai05d-forward-[0-9]+-[0-9]+$ ]]
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          # The remote directory is task-owned and never replaces deployed files.
+          ssh "${opts[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "umask 077; mkdir '$stage'"
+          cleanup() {
+            local original_status=$?
+            trap - EXIT
+            if ! ssh "${opts[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "rm -f -- '$stage/ai05d-forward-metering-readonly.sh' && rmdir -- '$stage'"; then
+              echo AI05D_STAGING_CLEANUP_FAILED >&2
+              exit 1
+            fi
+            exit "$original_status"
+          }
+          trap cleanup EXIT
+          cat scripts/ops/ai05d-forward-metering-readonly.sh | ssh "${opts[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "cat > '$stage/ai05d-forward-metering-readonly.sh'"
+          ssh "${opts[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "cd '$stage' && printf '%s  %s\n' '$digest' ai05d-forward-metering-readonly.sh | sha256sum --check --status && bash ai05d-forward-metering-readonly.sh"
