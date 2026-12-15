@@ -630,10 +630,10 @@ describe("ModelRuntimeService runtime flow", () => {
       expect(a.send).toHaveBeenCalledTimes(1); expect(h.entitlements.reportTokens).not.toHaveBeenCalled();
       expect(h.requestLog.record.mock.calls[0]?.[0]).toMatchObject({ status: "success", meteringRequestId: a.send.mock.calls[0]![0].requestId });
     });
-    it("delivers the known answer if only final lifecycle acknowledgement fails", async () => {
+    it.each(["close", "provider_returned"])("delivers the known answer if only lifecycle %s acknowledgement fails", async failedPhase => {
       const a = accounting();
-      const lifecycle = new CallLifecycleService({ $queryRawUnsafe: vi.fn(async (sql: string) => {
-        if (sql.includes("finished_at=now()")) throw new Error("completion metadata unavailable");
+      const lifecycle = new CallLifecycleService({ $queryRawUnsafe: vi.fn(async (sql: string, ...values: unknown[]) => {
+        if (failedPhase === "close" && sql.includes("finished_at=now()") || failedPhase === "provider_returned" && sql.includes("events=") && String(values[7]).includes("provider_returned")) throw new Error("completion metadata unavailable");
         if (sql.includes("INSERT INTO reqlog.call_lifecycle")) return [{ transport_attempt_id: "fixture" }];
         return [];
       }) } as never);

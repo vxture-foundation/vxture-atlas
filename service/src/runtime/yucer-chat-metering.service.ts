@@ -35,6 +35,14 @@ interface PendingReport {
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const pending: TokenReportOutcome = { billed: false, notBilledBecause: "failed" };
 
+/** An unknown deduction is never treated as a measured zero. */
+export function tokenReceiptSettled(receipt: TokenReportOutcome): boolean {
+  if (!receipt.billed || !receipt.tokenEventId) return false;
+  const amount = receipt.creditsDeducted;
+  if (receipt.creditSkipReason) return amount === undefined || amount === 0;
+  return Number.isSafeInteger(amount) && amount! >= 0 && (amount === 0 || !!receipt.usageEventId);
+}
+
 @Injectable()
 export class YucerChatMeteringService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(YucerChatMeteringService.name);
@@ -128,9 +136,7 @@ export class YucerChatMeteringService implements OnModuleInit, OnModuleDestroy {
   private async deliver(row: PendingReport): Promise<TokenReportOutcome> {
     if (!row.payload) return pending;
     const receipt = await this.send(row.payload);
-    const settled = receipt.billed && !!receipt.tokenEventId &&
-      (!(receipt.creditsDeducted && receipt.creditsDeducted > 0) || !!receipt.usageEventId);
-    if (settled) {
+    if (tokenReceiptSettled(receipt)) {
       try {
         await this.db.$queryRawUnsafe(`UPDATE reqlog.yucer_chat_reports SET delivered_at=now(),receipt=$3::jsonb
           WHERE inference_id=$1::uuid AND attempt_index=$2 AND delivered_at IS NULL RETURNING inference_id`,
@@ -162,9 +168,9 @@ export class YucerChatMeteringService implements OnModuleInit, OnModuleDestroy {
         (SELECT inference_id,attempt_index FROM reqlog.yucer_chat_reports WHERE delivered_at<now()-interval '30 days'
          AND payload IS NOT NULL LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING inference_id`);
       const [row] = await this.db.$queryRawUnsafe<{ pending: number; exhausted: number }[]>(`SELECT
-        count(*) FILTER(WHERE delivered_at IS NULL)::int pending,
-        count(*) FILTER(WHERE delivered_at IS NULL AND (attempts=8 OR created_at<=now()-interval '24 hours'))::int exhausted
-        FROM reqlog.yucer_chat_reports`);
+        count(*)::int pending,
+        count(*) FILTER(WHERE attempts=8 OR created_at<=now()-interval '24 hours')::int exhausted
+        FROM reqlog.yucer_chat_reports WHERE delivered_at IS NULL`);
       metricsRegistry.setGauge("yucer_chat_report_records", row?.pending ?? 0, { state: "pending" });
       metricsRegistry.setGauge("yucer_chat_report_records", row?.exhausted ?? 0, { state: "exhausted" });
     } catch { this.failure("worker"); }

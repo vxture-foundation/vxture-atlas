@@ -23,10 +23,11 @@ streaming, embed, parse and rerank retain their existing paths.
 One new table stores only known measured payloads and their original scope,
 fixed payload hash, physical/metering key and delivery receipt. A worker retries
 only these payloads, never a supplier call: eight tries, 24-hour automatic window,
-bounded leases, explicit exhausted backlog. Delivered payloads expire after
+bounded leases, indexed pending/retention scans and explicit exhausted backlog. Delivered payloads expire after
 30 days; immutable metadata and receipt remain. Unresolved facts are retained.
 If initial persistence fails, one ordinary same-key C3 delivery is attempted;
-the loss of durable recovery is explicitly logged/counted. Known model answers
+the loss of durable recovery is explicitly logged/counted. A missing/negative/fractional deduction never counts as measured zero; explicit
+no-charge skip reasons remain distinct. Known model answers
 and known C3 receipts are preserved if auxiliary acknowledgement writes fail.
 No response body, prompt, model credential or authorization token is stored.
 
@@ -41,7 +42,7 @@ require physical identity, candidate, workspace, task and logical request.
 - [x] Restart-safe same-payload delivery, concurrent leases and scope-negative cases
 - [x] Automatic retry cutoff, retention and current receipt projection
 - [x] DDL/Prisma lockstep and actual PostgreSQL initialization/replay in Docker
-- [ ] Isolated candidate bundle startup and restored negative controls
+- [x] Isolated candidate bundle startup and restored negative controls
 - [ ] Four-dimension local audit on a clean commit
 - [ ] Independent exact-source review, original PR/main gates and actual Sonar
 - [ ] Exact PR/release image startup and security verification

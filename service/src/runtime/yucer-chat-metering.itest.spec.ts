@@ -123,6 +123,17 @@ describe.skipIf(!connection)("Yucer known-report recovery with actual PostgreSQL
     await service.run(r, auth, async () => { id = service.metadata(r).inferenceId!; await service.report(r, report()); });
     const [row] = await db.$queryRawUnsafe<{ delivered_at: Date | null }[]>("SELECT delivered_at FROM reqlog.yucer_chat_reports WHERE inference_id=$1::uuid", id);
     expect(row?.delivered_at).toBeNull();
+    for (const sql of [
+      "UPDATE reqlog.yucer_chat_reports SET payload=NULL,delivered_at=now(),receipt='{}'::jsonb WHERE inference_id=$1::uuid RETURNING inference_id",
+      "UPDATE reqlog.yucer_chat_reports SET payload=NULL,delivered_at=now(),receipt='{\"billed\":true,\"tokenEventId\":\"raw\",\"creditsDeducted\":0}'::jsonb WHERE inference_id=$1::uuid RETURNING inference_id",
+      "UPDATE reqlog.yucer_chat_reports SET delivered_at=now(),receipt='{\"billed\":true,\"tokenEventId\":\"raw\"}'::jsonb WHERE inference_id=$1::uuid RETURNING inference_id",
+      "UPDATE reqlog.yucer_chat_reports SET delivered_at=now(),receipt='{\"billed\":true,\"tokenEventId\":\"raw\",\"creditsDeducted\":-1}'::jsonb WHERE inference_id=$1::uuid RETURNING inference_id",
+    ]) await expect(db.$queryRawUnsafe(sql, id)).rejects.toThrow();
+    for (const invalidReceipt of [null, {}, { billed: true, tokenEventId: "raw" }, { billed: true, tokenEventId: "raw", creditsDeducted: 0.5 }]) {
+      await expect(db.$queryRawUnsafe("UPDATE reqlog.yucer_chat_reports SET delivered_at=now(),receipt=$2::jsonb WHERE inference_id=$1::uuid RETURNING inference_id", id, JSON.stringify(invalidReceipt))).rejects.toThrow();
+    }
+    const [unchanged] = await db.$queryRawUnsafe<{ payload: unknown; delivered_at: Date | null }[]>("SELECT payload,delivered_at FROM reqlog.yucer_chat_reports WHERE inference_id=$1::uuid", id);
+    expect(unchanged?.payload).toBeTruthy(); expect(unchanged?.delivered_at).toBeNull();
   });
   it("freezes original identity/payload/receipt and forbids deletion under column grants", async () => {
     const { service } = make(), r = request(); let id = "";

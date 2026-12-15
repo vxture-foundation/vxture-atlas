@@ -4,6 +4,17 @@
 -- @category database
 -- @author AI-Generated
 -- @date 2026-12-14
+CREATE OR REPLACE FUNCTION reqlog.yucer_chat_receipt_settled(v jsonb) RETURNS boolean
+ LANGUAGE sql IMMUTABLE AS $$
+ SELECT (jsonb_typeof(v)='object' AND v->>'billed'='true' AND length(v->>'tokenEventId')>0 AND (
+   ((v->>'creditSkipReason') IN ('no_rate','failed_attempt','pre_cutover')
+     AND (NOT (v ? 'creditsDeducted') OR v->'creditsDeducted'='0'::jsonb))
+   OR (NOT (v ? 'creditSkipReason') AND jsonb_typeof(v->'creditsDeducted')='number'
+     AND (v->>'creditsDeducted')::numeric BETWEEN 0 AND 9007199254740991
+     AND trunc((v->>'creditsDeducted')::numeric)=(v->>'creditsDeducted')::numeric
+     AND ((v->>'creditsDeducted')::numeric=0 OR length(v->>'usageEventId')>0))
+ )) IS TRUE
+$$;
 CREATE TABLE IF NOT EXISTS reqlog.yucer_chat_reports (
  inference_id uuid NOT NULL,
  attempt_index smallint NOT NULL CHECK(attempt_index>=0),
@@ -22,10 +33,15 @@ CREATE TABLE IF NOT EXISTS reqlog.yucer_chat_reports (
  created_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(inference_id,attempt_index),
  UNIQUE(metering_request_id,attempt_index),
- CHECK(payload IS NOT NULL OR delivered_at IS NOT NULL)
+ CHECK(payload IS NOT NULL OR delivered_at IS NOT NULL),
+ CHECK(delivered_at IS NULL OR reqlog.yucer_chat_receipt_settled(receipt) IS TRUE)
 );
 CREATE INDEX IF NOT EXISTS yucer_chat_reports_pending ON reqlog.yucer_chat_reports(next_attempt_at)
  WHERE delivered_at IS NULL AND attempts<8;
+CREATE INDEX IF NOT EXISTS yucer_chat_reports_undelivered ON reqlog.yucer_chat_reports(created_at)
+ WHERE delivered_at IS NULL;
+CREATE INDEX IF NOT EXISTS yucer_chat_reports_retention ON reqlog.yucer_chat_reports(delivered_at)
+ WHERE delivered_at IS NOT NULL AND payload IS NOT NULL;
 CREATE OR REPLACE FUNCTION reqlog.guard_yucer_chat_report() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF TG_OP='INSERT' AND (NEW.attempts<>0 OR NEW.delivered_at IS NOT NULL OR NEW.receipt IS NOT NULL OR NEW.payload IS NULL) THEN
@@ -34,7 +50,7 @@ BEGIN
   IF (to_jsonb(NEW)-'payload'-'receipt'-'attempts'-'next_attempt_at'-'delivered_at')
      IS DISTINCT FROM (to_jsonb(OLD)-'payload'-'receipt'-'attempts'-'next_attempt_at'-'delivered_at')
      OR NEW.attempts<OLD.attempts THEN RAISE EXCEPTION 'yucer_chat_report_identity_frozen' USING ERRCODE='23514'; END IF;
-  IF NEW.payload IS DISTINCT FROM OLD.payload AND NOT (NEW.payload IS NULL AND OLD.delivered_at<now()-interval '30 days') THEN
+  IF NEW.payload IS DISTINCT FROM OLD.payload AND (NEW.payload IS NULL AND OLD.delivered_at IS NOT NULL AND OLD.delivered_at<now()-interval '30 days') IS NOT TRUE THEN
    RAISE EXCEPTION 'yucer_chat_report_payload_frozen' USING ERRCODE='23514'; END IF;
   IF OLD.delivered_at IS NOT NULL AND (to_jsonb(NEW)-'payload') IS DISTINCT FROM (to_jsonb(OLD)-'payload') THEN
    RAISE EXCEPTION 'yucer_chat_report_receipt_frozen' USING ERRCODE='23514'; END IF;

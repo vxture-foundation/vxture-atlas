@@ -239,16 +239,19 @@ export class ModelRuntimeService {
     await this.lifecycle.open(identity);
     try {
       const response = await this.chatTracked(request, auth, signal, identity);
-      try { await this.lifecycle.close(identity, "succeeded"); }
-      catch (error) {
-        if (auth?.callerProductCode !== "yucer") throw error;
-        this.logger.error("Known Yucer chat answer retained; lifecycle completion requires reconciliation");
-      }
+      await this.knownChatObservation(auth, () => this.lifecycle.close(identity, "succeeded"));
       return response;
     } catch (error) {
       if (signal?.aborted) await this.lifecycle.event(identity, "aborted");
       await this.lifecycle.close(identity, signal?.aborted ? "aborted" : "failed");
       throw error;
+    }
+  }
+  private async knownChatObservation(auth: S2sAuthContext | undefined, write: () => Promise<void>): Promise<void> {
+    try { await write(); }
+    catch (error) {
+      if (auth?.callerProductCode !== "yucer") throw error;
+      this.logger.error("Known Yucer chat answer retained; lifecycle completion requires reconciliation");
     }
   }
   /** Same-owner metadata read, with no operator-token or service-mode widening. */
@@ -347,7 +350,7 @@ export class ModelRuntimeService {
             { latencyMs, totalTokens: providerResponse.totalTokens },
           );
 
-          if (lifecycle) await this.lifecycle.event(lifecycle, "provider_returned", fallbackAttempt, model.modelCode, model.provider);
+          if (lifecycle) await this.knownChatObservation(auth, () => this.lifecycle.event(lifecycle, "provider_returned", fallbackAttempt, model.modelCode, model.provider));
           return {
             id: requestId,
             modelCode: model.modelCode,
