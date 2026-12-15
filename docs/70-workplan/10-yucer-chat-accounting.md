@@ -93,8 +93,11 @@ full revision label are not defects. FullSHA is bound by the exact build/tag;
 shortSHA and runtime production override matched actual isolated health.
 
 The host's deployed-digest log was partially masked and local tailnet read was
-unavailable. Existing read-only logs run49501074806/service=app/tail=0 is pending
-owner approval to read full container identity; no application log body requested.
+unavailable. Owner-approved existing read-only logs49501074806/service=app/tail=0
+succeeded: actual sha-d905218 container imageID and RepoDigest visible segments
+match the formal image, but GitHub still masks the full string. Complete host
+digest was not independently read unredacted. No application log body was read,
+and the same query was not rerun.
 This does not close real provider retry/fallback/partial, same-payload report
 recovery or chronological carry-threshold evidence. Supplier cancellation ACK/
 usage/cost unknown and AI06 six deferred cases remain unchanged.
