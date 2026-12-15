@@ -1,5 +1,14 @@
 # 70-workplan - Task checklist
 
+## 2026-12-15 Yucer chat accounting production release
+
+PR160/main d905218a is released as v0.10.7. Owner-approved DDL15 and application
+run49498931912 passed; formal image/isolated startup and original Yucer task
+readback passed. Current-agent review was explicitly owner-directed and is not
+independent. Full production anomaly matrix and Yucer D05/E05 remain open.
+Evidence and limitations: [10](10-yucer-chat-accounting.md).
+
+
 What is done and what is left. Status only - no progress narrative; the
 reasoning behind a design lives in `docs/30-design/`, the reasoning behind a
 deferral in `docs/60-operations/10-tech-debt.md`.

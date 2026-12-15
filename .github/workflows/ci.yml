@@ -372,7 +372,13 @@ jobs:
             -p 127.0.0.1::5432 postgres:18-alpine >/dev/null
           ready=false
           for attempt in $(seq 1 30); do
-            if docker exec "$client" pg_isready -U postgres -d "$database" >/dev/null; then ready=true; break; fi
+            # The entrypoint's temporary Unix-socket server answers pg_isready
+            # before database initialization has finished. Require the final
+            # TCP server and an actual query against this exact database.
+            if docker exec -e PGPASSWORD="$password" "$client" \
+              psql -X -h 127.0.0.1 -U postgres -d "$database" -Atqc 'SELECT 1' >/dev/null 2>&1; then
+              ready=true; break
+            fi
             sleep 1
           done
           test "$ready" = true
