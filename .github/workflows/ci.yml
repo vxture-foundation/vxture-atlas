@@ -280,7 +280,9 @@ jobs:
       # that 404s is not. Catches the "cannot boot" class (a provider missing
       # from AtlasModule) that shipped green once already.
       - name: Boot smoke (the built bundle actually serves)
-        run: node scripts/dev/boot-smoke.mjs
+        run: |
+          node scripts/dev/boot-smoke.mjs
+          node service/dist/operations-recovery.cjs --help
 
       - name: Step timing summary
         if: always()
@@ -354,6 +356,36 @@ jobs:
         run: pnpm --filter @atlas/service test:coverage
         env:
           ATLAS_YUCER_METERING_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/atlas_yucer_ci
+
+      - name: Original-attempt recovery on isolated PostgreSQL (serial)
+        shell: bash
+        run: |
+          set -euo pipefail
+          client="atlas-operations-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          database="atlas_operations_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::${password}"
+          cleanup() { docker rm -fv "$client" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "$client" --memory=256m --memory-swap=256m --cpus=1 --pids-limit=96 \
+            -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB="$database" \
+            -p 127.0.0.1::5432 postgres:18-alpine >/dev/null
+          ready=false
+          for attempt in $(seq 1 30); do
+            if docker exec "$client" pg_isready -U postgres -d "$database" >/dev/null; then ready=true; break; fi
+            sleep 1
+          done
+          test "$ready" = true
+          for replay in 1 2; do
+            for file in deploy/database/ddl/00_baseline.sql deploy/database/ddl/97_service_role.sql \
+              deploy/database/ddl/98_column_locks.sql deploy/database/ddl/incr/*.sql; do
+              docker exec -i "$client" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d "$database" < "$file" >/dev/null
+            done
+          done
+          port="$(docker port "$client" 5432/tcp | sed 's/.*://')"
+          export ATLAS_OPERATIONS_TEST_DATABASE_URL="postgresql://postgres:${password}@127.0.0.1:${port}/${database}"
+          pnpm --filter @atlas/service exec vitest run src/operations/operations-outbox.itest.spec.ts \
+            --maxWorkers=1 --no-file-parallelism
 
       - name: Step timing summary
         if: always()

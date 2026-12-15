@@ -17,6 +17,10 @@ import { OperationsPlatformClient } from "./operations-platform.client";
 import { OperationsOutboxRepository } from "./operations-outbox.repository";
 import type { AiModelRecord } from "../types/runtime.types";
 import type { OperationsContext } from "./operations.types";
+import {
+  ProviderCapabilityNotImplementedError,
+  ProviderHttpError,
+} from "../providers/base.provider";
 
 const context: OperationsContext = {
   executionToken: "execution-secret",
@@ -43,6 +47,108 @@ afterEach(() => {
   vi.useRealTimers();
 });
 describe("operations provider lifecycle", () => {
+  it("durably records a typed local capability refusal as not charged before delivery", async () => {
+    const service = new OperationsService();
+    vi.spyOn(service, "begin").mockResolvedValue(reservation);
+    const fact = vi
+      .spyOn(OperationsOutboxRepository.prototype, "fact")
+      .mockResolvedValue(undefined);
+    const delivered = vi
+      .spyOn(OperationsOutboxRepository.prototype, "delivered")
+      .mockResolvedValue(undefined);
+    const request = vi
+      .spyOn(OperationsPlatformClient.prototype, "request")
+      .mockImplementation(async (_path, body) => {
+        return {
+          reservation_id: reservation.reservation_id,
+          source_event_id: (body as { source_event_id: string })
+            .source_event_id,
+          fact_recorded: true,
+        } as never;
+      });
+    const failure = new ProviderCapabilityNotImplementedError(
+      "vendor",
+      "parseDocument",
+    );
+    await expect(
+      service.execute(
+        context,
+        model,
+        "call",
+        0,
+        10,
+        { pages: 1 },
+        false,
+        async () => {
+          throw failure;
+        },
+      ),
+    ).rejects.toBe(failure);
+    expect(fact.mock.calls[0]?.[1]).toMatchObject({
+      outcome: "failed",
+      billing_status: "not_charged",
+      provider_request_id: null,
+      measurements: [
+        "tokens.input",
+        "tokens.output",
+        "tokens.cache_write",
+        "tokens.cache_read",
+      ].map((metric) => ({ metric, amount: "0", unit: "token" })),
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(delivered).toHaveBeenCalledWith(reservation.reservation_id);
+    expect(fact.mock.invocationCallOrder[0]).toBeLessThan(
+      request.mock.invocationCallOrder[0]!,
+    );
+  });
+  it.each([
+    new ProviderHttpError("rate limited", 429, "vendor"),
+    new Error("provider timed out"),
+    new Error("MODEL_NOT_IMPLEMENTED"),
+    new UpstreamCallFailure("no supplier counts", {}),
+  ])(
+    "does not infer free usage from an external or untyped failure: %s",
+    async (failure) => {
+      const service = new OperationsService();
+      vi.spyOn(service, "begin").mockResolvedValue(reservation);
+      const fact = vi
+        .spyOn(OperationsOutboxRepository.prototype, "fact")
+        .mockResolvedValue(undefined);
+      const request = vi.spyOn(OperationsPlatformClient.prototype, "request");
+      await expect(
+        service.execute(context, model, "call", 0, 5, {}, false, async () => {
+          throw failure;
+        }),
+      ).rejects.toBe(failure);
+      expect(fact).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+  it.each([false, true])(
+    "stops failover when a failed attempt cannot be stored (local refusal=%s)",
+    async (local) => {
+      const service = new OperationsService(),
+        disk = new Error("storage unavailable");
+      vi.spyOn(service, "begin").mockResolvedValue(reservation);
+      vi.spyOn(OperationsOutboxRepository.prototype, "fact").mockRejectedValue(
+        disk,
+      );
+      const request = vi.spyOn(OperationsPlatformClient.prototype, "request");
+      const supplier = vi.fn(async () => {
+        throw local
+          ? new ProviderCapabilityNotImplementedError("vendor", "parseDocument")
+          : new UpstreamCallFailure("paid failure", {
+              promptTokens: 2,
+              completionTokens: 1,
+            });
+      });
+      await expect(
+        service.execute(context, model, "call", 0, 5, {}, false, supplier),
+      ).rejects.toMatchObject({ failure: disk });
+      expect(supplier).toHaveBeenCalledTimes(1);
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
   it("refuses unbounded models and malformed platform reservations before supplier dispatch", async () => {
     const request = vi
       .spyOn(OperationsPlatformClient.prototype, "request")
