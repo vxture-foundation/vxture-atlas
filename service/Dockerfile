@@ -7,7 +7,8 @@
 # Debian userland - the OS surface is the node binary plus libc, and the
 # container runs as the unprivileged `nonroot` user.
 #
-# The image ships ONE file of application code: dist/main.cjs. esbuild inlines
+# The image ships dist/main.cjs plus the explicitly invoked operations-recovery
+# CLI. The CLI adds no listener or background worker. esbuild inlines
 # every runtime dependency, including Prisma's wasm query compiler as base64,
 # which is most of what makes the bundle 8.6MB. No node_modules, and no
 # src/generated: this header claimed src/generated was a runtime dependency

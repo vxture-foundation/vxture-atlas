@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Atlas - model registry, routing, quota and metering",
   "scripts": {
-    "build": "esbuild src/main.ts --bundle --platform=node --format=cjs --target=node24 --outfile=dist/main.cjs --tsconfig=tsconfig.json --external:@nestjs/websockets/socket-module --external:@nestjs/microservices --external:@nestjs/microservices/microservices-module --external:@prisma/client --external:class-transformer --external:class-validator",
+    "build": "esbuild main=src/main.ts operations-recovery=src/operations/operations-recovery.cli.ts --bundle --platform=node --format=cjs --target=node24 --outdir=dist --out-extension:.js=.cjs --tsconfig=tsconfig.json --external:@nestjs/websockets/socket-module --external:@nestjs/microservices --external:@nestjs/microservices/microservices-module --external:@prisma/client --external:class-transformer --external:class-validator",
     "dev": "pnpm run build && node dist/main.cjs",
     "start": "node dist/main.cjs",
     "test": "vitest run",
