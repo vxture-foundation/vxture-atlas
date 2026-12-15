@@ -296,6 +296,8 @@ model GatewayApiKey {
 // ── reqlog schema（高频 AI 请求 / 错误日志，按月分区，append-only） ──
 
 model RequestRecord {
+  inferenceId String? @map("inference_id") @db.Uuid
+  meteringRequestId String? @map("metering_request_id") @db.VarChar(64)
   id                     String   @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   requestId              String   @map("request_id") @db.VarChar(128)
   /// product_251 X-2: the caller's task identity, stored verbatim. VarChar and
@@ -667,5 +669,27 @@ model CallLifecycle {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   finishedAt DateTime? @map("finished_at") @db.Timestamptz(6)
   @@map("call_lifecycle")
+  @@schema("reqlog")
+}
+
+model YucerChatReport {
+  inferenceId String @map("inference_id") @db.Uuid
+  attemptIndex Int @map("attempt_index") @db.SmallInt
+  tenantId String? @map("tenant_id") @db.VarChar(128)
+  workspaceId String @map("workspace_id") @db.VarChar(128)
+  actorSub String @map("actor_sub") @db.VarChar(128)
+  taskId String @map("task_id") @db.VarChar(128)
+  logicalRequestId String @map("logical_request_id") @db.VarChar(128)
+  meteringRequestId String @map("metering_request_id") @db.VarChar(64)
+  payloadHash String @map("payload_hash") @db.VarChar(64)
+  payload Json?
+  receipt Json?
+  attempts Int @default(0)
+  nextAttemptAt DateTime @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+  deliveredAt DateTime? @map("delivered_at") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  @@id([inferenceId,attemptIndex])
+  @@unique([meteringRequestId,attemptIndex])
+  @@map("yucer_chat_reports")
   @@schema("reqlog")
 }

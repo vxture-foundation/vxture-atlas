@@ -175,6 +175,8 @@ export class RequestLogService {
           // a provider these are facts - 0 ms queued, not a batch.
           queueWaitMs: reached ? 0 : null,
           isBatch: reached ? false : null,
+          inferenceId: asUuidOrNull(entry.inferenceId),
+          meteringRequestId: clamp(entry.meteringRequestId,64),
           requestId: clamp(entry.requestId, 128) ?? entry.requestId,
           status: entry.status,
           // Clamped but NOT coerced (product_251 X-2 requires it verbatim).

@@ -48,6 +48,24 @@ function makeRepo(overrides: Record<string, unknown> = {}) {
 }
 
 describe("ObservabilityService.searchLogs", () => {
+  it("projects the current recovered receipt without changing original log billing facts", async () => {
+    const original = makeRow({ productCode: "yucer", inferenceId: "physical", meteringRequestId: "metering", billedAmount: null } as never);
+    const repo = makeRepo({ searchRequestLogs: vi.fn().mockResolvedValue([original]) });
+    const current = { inferenceId: "physical", attemptIndex: 0, deliveredAt: new Date(), attempts: 2,
+      receipt: { billed: true, tokenEventId: "raw", usageEventId: "commercial" }, createdAt: new Date() };
+    const repository = { ...repo, yucerChatDeliveries: vi.fn().mockResolvedValue([current]) };
+    const result = await new ObservabilityService(repository as never).searchLogs({});
+    expect(result.items[0]?.tokenDelivery).toEqual({ state: "delivered", attempts: 2, receipt: current.receipt });
+    expect(result.items[0]).toMatchObject({ billedAmount: null }); expect(original).toMatchObject({ billedAmount: null });
+    expect(repository.yucerChatDeliveries).toHaveBeenCalledWith([original]);
+  });
+  it("keeps the original logs readable with an explicit unavailable receipt projection", async () => {
+    const repo = { ...makeRepo({ searchRequestLogs: vi.fn().mockResolvedValue([makeRow({ productCode: "yucer", inferenceId: "physical" } as never)]) }),
+      yucerChatDeliveries: vi.fn().mockRejectedValue(new Error("read failed")) };
+    const result = await new ObservabilityService(repo as never).searchLogs({});
+    expect(result.items[0]?.tokenDelivery).toEqual({ state: "unavailable", receipt: null });
+  });
+
   it("rejects an unknown status before querying the repository", async () => {
     const repo = makeRepo();
     const svc = new ObservabilityService(repo as never);

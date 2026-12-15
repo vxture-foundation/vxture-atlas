@@ -1318,6 +1318,19 @@ export class ModelRegistryRepository {
     });
   }
 
+  /** Current receipt projection leaves append-only historical log facts intact. */
+  async yucerChatDeliveries(rows: RequestLogRecord[]) {
+    const keys = rows.filter(row => row.productCode === "yucer" && row.inferenceId && row.workspaceId && row.taskId);
+    if (!keys.length) return [];
+    const scope = keys.map(row => ({ inference_id: row.inferenceId, attempt_index: row.attemptIndex ?? 0,
+      workspace_id: row.workspaceId, task_id: row.taskId, logical_request_id: row.requestId }));
+    return prisma.$queryRawUnsafe<{ inferenceId: string; attemptIndex: number; deliveredAt: Date | null; attempts: number; receipt: unknown; createdAt: Date }[]>(
+      `SELECT r.inference_id AS "inferenceId",r.attempt_index AS "attemptIndex",r.delivered_at AS "deliveredAt",
+        r.attempts,r.receipt,r.created_at AS "createdAt" FROM reqlog.yucer_chat_reports r
+       JOIN jsonb_to_recordset($1::jsonb) AS k(inference_id uuid,attempt_index int,workspace_id text,task_id text,logical_request_id text)
+       USING(inference_id,attempt_index,workspace_id,task_id,logical_request_id)`, JSON.stringify(scope));
+  }
+
   /**
    * Error detail for a page of `searchRequestLogs` results - `error_records`
    * has no FK to `request_records` (both keyed loosely by the app-level

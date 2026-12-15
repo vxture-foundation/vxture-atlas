@@ -12,6 +12,8 @@ import type { CostUnit } from "./cost-unit";
  * guessed - see `request-log.service.ts` for the UUID coercion rule.
  */
 export interface RequestLogEntry {
+  inferenceId?: string | undefined;
+  meteringRequestId?: string | undefined;
   requestId: string;
   status: "success" | "error" | "timeout";
 
@@ -197,6 +199,8 @@ export interface ErrorLogEntry {
  * partial attribution), so the read shape allows the same.
  */
 export interface RequestLogRecord {
+  inferenceId?: string | null;
+  meteringRequestId?: string | null;
   id: string;
   requestId: string;
   /**

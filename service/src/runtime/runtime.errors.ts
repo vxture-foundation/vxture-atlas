@@ -49,6 +49,7 @@ export type ModelRuntimeErrorCode =
   | "RATE_LIMITED"
   // --- upstream ---
   | "PROVIDER_UNAVAILABLE"
+  | "INFERENCE_RESULT_UNKNOWN"
   | "CALL_LIFECYCLE_UNAVAILABLE"
   | "CALL_LIFECYCLE_INVALID"
   | "CALL_LIFECYCLE_DENIED"
@@ -210,6 +211,7 @@ const RETRYABLE: Record<ModelRuntimeErrorCode, boolean> = {
   QUOTA_EXCEEDED: false,
   RATE_LIMITED: true,
   PROVIDER_UNAVAILABLE: true,
+  INFERENCE_RESULT_UNKNOWN: false,
   // An observed request may already have reached a paid upstream. Read its
   // exact attempt instead of automatically retrying an unknown outcome.
   CALL_LIFECYCLE_UNAVAILABLE: false,

@@ -1,3 +1,4 @@
+import { YucerChatMeteringService } from "./runtime/yucer-chat-metering.service";
 import { CallLifecycleService } from "./lifecycle/call-lifecycle.service";
 import { prisma } from "./prisma";
 import {OperationsService} from "./operations/operations.service";
@@ -121,6 +122,7 @@ import { AuditMiddleware } from "./audit/audit.middleware";
     GatewayApiKeyRepository,
     ObservabilityService,
     CallLifecycleService,
+    YucerChatMeteringService,
     AuditService,
     AuditMiddleware,
     ServiceHealthService,

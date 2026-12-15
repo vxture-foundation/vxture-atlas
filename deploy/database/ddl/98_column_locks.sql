@@ -205,3 +205,7 @@ GRANT UPDATE (revision, rules, updated_by, updated_at) ON model.product_grant_po
 GRANT SELECT,INSERT ON reqlog.operations_outbox TO atlas_svc;
 REVOKE UPDATE,DELETE ON reqlog.operations_outbox FROM atlas_svc;
 GRANT UPDATE(fact,delivered_at,lease_until,updated_at) ON reqlog.operations_outbox TO atlas_svc;
+
+-- Measured usage and original identity remain frozen during report recovery.
+REVOKE UPDATE,DELETE ON reqlog.yucer_chat_reports FROM atlas_svc;
+GRANT UPDATE(payload,receipt,attempts,next_attempt_at,delivered_at) ON reqlog.yucer_chat_reports TO atlas_svc;

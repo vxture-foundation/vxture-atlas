@@ -1,5 +1,5 @@
 {
-  "fingerprint": "c1-e58fd68068f7",
+  "fingerprint": "c1-d0a1ace461b3",
   "errorCodes": [
     {
       "code": "APPLICATION_ID_REQUIRED",
@@ -99,6 +99,10 @@
     },
     {
       "code": "HEALTH_TOKEN_WRONG_SCOPE",
+      "retryable": false
+    },
+    {
+      "code": "INFERENCE_RESULT_UNKNOWN",
       "retryable": false
     },
     {

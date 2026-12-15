@@ -14,6 +14,8 @@ import {
 
 type LabelDict = Record<string, string>;
 type MetricName =
+  | "yucer_chat_report_failures_total"
+  | "yucer_chat_report_records"
   | "operations_outbox_records"
   | "operations_outbox_oldest_seconds"
   | "model_requests_total"
@@ -42,6 +44,8 @@ type MetricDefinition = {
 };
 
 const METRIC_DEFINITIONS: Record<MetricName, MetricDefinition> = {
+  yucer_chat_report_failures_total: { type: "counter", help: "Yucer chat usage requiring reconciliation.", labelNames: ["reason"] },
+  yucer_chat_report_records: { type: "gauge", help: "Undelivered measured Yucer chat reports.", labelNames: ["state"] },
   operations_outbox_records:{type:"gauge",help:"Durable operations records requiring delivery or reconciliation.",labelNames:["state"]},
   operations_outbox_oldest_seconds:{type:"gauge",help:"Age of the oldest unacknowledged operations intent.",labelNames:[]},
   model_requests_total: {
