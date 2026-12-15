@@ -163,6 +163,13 @@ export class ModelRuntimeController {
     return this.runtime.callLifecycle(req.s2sAuth, query["taskId"], query["requestId"], query["transportAttemptId"]);
   }
 
+  @Get("calls/acceptance-plan")
+  @Header("Cache-Control", "private, no-store")
+  acceptancePlan(@Query() query: Record<string, unknown>, @Req() req: S2sAuthenticatedRequest) {
+    rejectUnknownV1Filters(query as Record<string, string>, []);
+    return this.runtime.acceptancePlan(req.s2sAuth);
+  }
+
   /**
    * Unfiltered when called without `tenantId` (existing behavior, unchanged -
    * ops/admin tooling). With `tenantId`, returns only the models that tenant/
