@@ -2,7 +2,7 @@
 # On-host deployment lifecycle for the atlas production stack. Invoked by CI
 # (deploy.yml / rollback.yml) after the image build.
 #
-#   bash deploy.sh all       # directories -> start -> verify -> prune
+#   bash deploy.sh all       # directories -> start -> verify
 #   bash deploy.sh start     # pull image (primary, then fallback) + up -d
 #   bash deploy.sh verify    # health check
 #   bash deploy.sh prune     # remove unreferenced images (frees old sha-* tags)
@@ -318,7 +318,6 @@ cmd_all() {
   cmd_directories
   cmd_start
   cmd_verify
-  cmd_prune
 }
 
 case "${1:-}" in
