@@ -6,7 +6,14 @@
  * @author AI-Generated
  * @date 2026-12-15
  */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  operationsRecoveryEntry,
+  runOperationsRecovery,
+} from "./operations-recovery.cli";
 import {
   OperationsRecovery,
   parseRecoveryReferences,
@@ -17,6 +24,35 @@ import {
   type RecoveryStore,
 } from "./operations-recovery";
 import type { OperationsFact } from "./operations.types";
+
+const cli = vi.hoisted(() => ({
+  disconnect: vi.fn(),
+  evidence: vi.fn(),
+  recover: vi.fn(),
+  delivered: vi.fn(),
+  request: vi.fn(),
+  mode: vi.fn(),
+  configured: vi.fn(),
+}));
+vi.mock("../prisma", () => ({ prisma: { $disconnect: cli.disconnect } }));
+vi.mock("./operations-outbox.repository", () => ({
+  OperationsOutboxRepository: class {
+    recoveryEvidence = cli.evidence;
+    recoverFact = cli.recover;
+    delivered = cli.delivered;
+  },
+}));
+vi.mock("./operations-platform.client", () => ({
+  OperationsPlatformClient: class {
+    request = cli.request;
+  },
+}));
+vi.mock("../platform/platform-s2s-token", () => ({
+  PlatformS2sTokenProvider: class {
+    mode = cli.mode;
+    isConfigured = cli.configured;
+  },
+}));
 
 const reference: RecoveryReference = {
   reservation_id: "11111111-1111-4111-8111-111111111111",
@@ -320,5 +356,208 @@ describe("operations original-attempt recovery", () => {
         ?.status,
     ).toBe("pending_delivery");
     expect(f.store.delivered).not.toHaveBeenCalled();
+  });
+});
+
+// ============================================================================
+// Exercise the real CLI parser and recovery logic with isolated manifest files.
+// ============================================================================
+describe("operations recovery command", () => {
+  let directory: string,
+    manifest: string,
+    previousExit: typeof process.exitCode;
+  beforeEach(async () => {
+    vi.resetAllMocks();
+    previousExit = process.exitCode;
+    process.exitCode = undefined;
+    directory = await mkdtemp(join(tmpdir(), "atlas-recovery-cli-"));
+    manifest = join(directory, "references.json");
+    await writeFile(manifest, JSON.stringify([reference]));
+    vi.stubEnv(
+      "DATABASE_URL",
+      "postgresql://fixture:fixture@127.0.0.1/atlas_operations_cli",
+    );
+    vi.stubEnv("OPERATIONS_EXECUTION_ENABLED", "true");
+    vi.stubEnv("PLATFORM_API_URL", "http://127.0.0.1:1");
+    cli.evidence.mockResolvedValue(evidence());
+    cli.recover.mockResolvedValue({ delivered: false });
+    cli.disconnect.mockResolvedValue(undefined);
+    cli.delivered.mockResolvedValue(undefined);
+    cli.mode.mockReturnValue("bearer");
+    cli.configured.mockReturnValue(true);
+    cli.request.mockImplementation(
+      async (_path: string, body: OperationsFact) => ({
+        reservation_id: reference.reservation_id,
+        source_event_id: body.source_event_id,
+        fact_recorded: true,
+      }),
+    );
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(async () => {
+    process.exitCode = previousExit;
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    await rm(directory, { recursive: true, force: true });
+  });
+  async function planHash(): Promise<string> {
+    await runOperationsRecovery(["--manifest", manifest]);
+    const output = JSON.parse(
+      String(vi.mocked(console.log).mock.calls.at(-1)?.[0]),
+    ) as { plan_sha256: string };
+    return output.plan_sha256;
+  }
+  it("prints usage without opening storage or reading credentials", async () => {
+    vi.stubEnv("DATABASE_URL", "");
+    await operationsRecoveryEntry(["--help"]);
+    expect(console.log).toHaveBeenCalledWith(
+      expect.stringContaining("--expected-plan-sha256"),
+    );
+    expect(cli.evidence).not.toHaveBeenCalled();
+    expect(cli.disconnect).not.toHaveBeenCalled();
+  });
+  it("defaults to a read-only plan with bounded database settings and no network calls", async () => {
+    await runOperationsRecovery(["--manifest", manifest]);
+    const url = new URL(process.env["DATABASE_URL"]!);
+    expect(url.searchParams.get("options")).toContain(
+      "default_transaction_read_only=on",
+    );
+    expect(url.searchParams.get("options")).toContain("statement_timeout=5000");
+    expect(url.searchParams.get("application_name")).toBe(
+      "atlas-original-attempt-recovery",
+    );
+    expect(cli.recover).not.toHaveBeenCalled();
+    expect(cli.request).not.toHaveBeenCalled();
+    expect(cli.disconnect).toHaveBeenCalledOnce();
+    expect(String(vi.mocked(console.log).mock.calls[0]?.[0])).not.toContain(
+      "fixture:fixture",
+    );
+  });
+  it.each([
+    [],
+    ["--invalid"],
+    ["--manifest"],
+    ["--manifest", "--apply"],
+    ["--manifest", "x", "--manifest", "y"],
+    ["--apply", "--apply"],
+    ["--manifest", "x", "--apply"],
+    ["--manifest", "x", "--apply", "--expected-plan-sha256", "bad"],
+    ["--manifest", "x", "--expected-plan-sha256", "a".repeat(64)],
+  ])(
+    "rejects malformed or ambiguous arguments before storage: %j",
+    async (...args) => {
+      await expect(runOperationsRecovery(args as string[])).rejects.toThrow();
+      expect(cli.evidence).not.toHaveBeenCalled();
+      expect(cli.recover).not.toHaveBeenCalled();
+    },
+  );
+  it("rejects non-files, excessive manifests, malformed JSON and invalid database protocols", async () => {
+    await expect(
+      runOperationsRecovery(["--manifest", directory]),
+    ).rejects.toThrow("bounded regular");
+    await writeFile(manifest, "x".repeat(65537));
+    await expect(
+      runOperationsRecovery(["--manifest", manifest]),
+    ).rejects.toThrow("bounded regular");
+    await writeFile(manifest, "not-json");
+    await expect(
+      runOperationsRecovery(["--manifest", manifest]),
+    ).rejects.toThrow();
+    await writeFile(manifest, JSON.stringify([reference]));
+    vi.stubEnv("DATABASE_URL", "https://example.test/not-a-database");
+    await expect(
+      runOperationsRecovery(["--manifest", manifest]),
+    ).rejects.toThrow("PostgreSQL URL");
+    expect(cli.evidence).not.toHaveBeenCalled();
+  });
+  it("requires configured delegated reporter and explicit execution enablement for apply", async () => {
+    const args = [
+      "--manifest",
+      manifest,
+      "--apply",
+      "--expected-plan-sha256",
+      "a".repeat(64),
+    ];
+    vi.stubEnv("OPERATIONS_EXECUTION_ENABLED", "false");
+    await expect(runOperationsRecovery(args)).rejects.toThrow(
+      "Configured operations reporter",
+    );
+    vi.stubEnv("OPERATIONS_EXECUTION_ENABLED", "true");
+    cli.mode.mockReturnValue("header");
+    await expect(runOperationsRecovery(args)).rejects.toThrow(
+      "Configured operations reporter",
+    );
+    cli.mode.mockReturnValue("bearer");
+    cli.configured.mockReturnValue(false);
+    await expect(runOperationsRecovery(args)).rejects.toThrow(
+      "Configured operations reporter",
+    );
+    cli.configured.mockReturnValue(true);
+    vi.stubEnv("PLATFORM_API_URL", " ");
+    await expect(runOperationsRecovery(args)).rejects.toThrow(
+      "Configured operations reporter",
+    );
+    expect(cli.recover).not.toHaveBeenCalled();
+    expect(cli.request).not.toHaveBeenCalled();
+  });
+  it("applies only the reviewed plan, prints a receipt and closes its database connection", async () => {
+    const hash = await planHash();
+    vi.stubEnv(
+      "DATABASE_URL",
+      "postgresql://fixture:fixture@127.0.0.1/atlas_operations_cli",
+    );
+    await runOperationsRecovery([
+      "--manifest",
+      manifest,
+      "--apply",
+      "--expected-plan-sha256",
+      hash,
+    ]);
+    expect(cli.recover).toHaveBeenCalledOnce();
+    expect(cli.request).toHaveBeenCalledOnce();
+    expect(cli.delivered).toHaveBeenCalledWith(reference.reservation_id);
+    expect(cli.disconnect).toHaveBeenCalledTimes(2);
+    expect(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])).toContain(
+      '"status":"delivered"',
+    );
+    expect(process.exitCode).toBeUndefined();
+  });
+  it("reports unresolved evidence and failed delivery as incomplete, and sanitizes unexpected failures", async () => {
+    const unknown = evidence();
+    unknown.request.usage_source = "absent";
+    cli.evidence.mockResolvedValue(unknown);
+    let hash = await planHash();
+    await runOperationsRecovery([
+      "--manifest",
+      manifest,
+      "--apply",
+      "--expected-plan-sha256",
+      hash,
+    ]);
+    expect(process.exitCode).toBe(2);
+    expect(cli.request).not.toHaveBeenCalled();
+    cli.evidence.mockResolvedValue(evidence());
+    hash = await planHash();
+    cli.request.mockRejectedValue(new Error("unreachable"));
+    await runOperationsRecovery([
+      "--manifest",
+      manifest,
+      "--apply",
+      "--expected-plan-sha256",
+      hash,
+    ]);
+    expect(process.exitCode).toBe(2);
+    expect(cli.delivered).not.toHaveBeenCalled();
+    cli.evidence.mockRejectedValue(new Error("postgresql://secret:private@db"));
+    await operationsRecoveryEntry(["--manifest", manifest]);
+    expect(process.exitCode).toBe(1);
+    expect(cli.disconnect).toHaveBeenCalledTimes(5);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining("refused or failed"),
+    );
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(
+      "secret:private",
+    );
   });
 });

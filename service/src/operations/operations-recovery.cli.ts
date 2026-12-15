@@ -15,7 +15,7 @@ import {
 // ============================================================================
 // Default mode is read-only. Apply requires the exact independently reviewed hash.
 // ============================================================================
-async function main(args: string[]): Promise<void> {
+export async function runOperationsRecovery(args: string[]): Promise<void> {
   if (args.length === 1 && args[0] === "--help") {
     console.log(
       "Usage: node dist/operations-recovery.cjs --manifest FILE [--apply --expected-plan-sha256 SHA256]",
@@ -108,10 +108,16 @@ async function main(args: string[]): Promise<void> {
     await prisma.$disconnect();
   }
 }
-void main(process.argv.slice(2)).catch(() => {
-  // Never echo database URLs, token responses or caller-controlled exceptions.
-  console.error(
-    "Operations recovery refused or failed; inspect the manifest, hash, binding and configured reporter. No supplier calls were dispatched.",
-  );
-  process.exitCode = 1;
-});
+export async function operationsRecoveryEntry(args: string[]): Promise<void> {
+  try {
+    await runOperationsRecovery(args);
+  } catch {
+    // Never echo database URLs, token responses or caller-controlled exceptions.
+    console.error(
+      "Operations recovery refused or failed; inspect the manifest, hash, binding and configured reporter. No supplier calls were dispatched.",
+    );
+    process.exitCode = 1;
+  }
+}
+if (typeof require !== "undefined" && require.main === module)
+  void operationsRecoveryEntry(process.argv.slice(2));
