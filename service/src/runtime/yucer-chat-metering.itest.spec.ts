@@ -75,6 +75,14 @@ describe.skipIf(!connection)("Yucer known-report recovery with actual PostgreSQL
       const afterFault = (await acceptanceReadback(identity, db, Date.now())).controlledFaults;
       expect(afterFault.processStartedAt).toBe(beforeFault.processStartedAt);
       expect(afterFault.receiptLosses).toBe(beforeFault.receiptLosses + 1);
+      const readback = await acceptanceReadback(identity, db, Date.now());
+      const fact = readback.facts.find(value => (value as { case?: string }).case === "receipt-loss") as unknown as {
+        reports: { tokens: { input: string; output: string; cacheRead: string; cacheWrite: string } }[] };
+      expect(fact.reports).toHaveLength(1);
+      expect(fact.reports[0]!.tokens).toEqual({ input: "7", output: "2", cacheRead: "1", cacheWrite: "0" });
+      for (const field of ["creditsDeducted", "creditsMicro", "wholeDue", "usageEventId", "rateInput"]) {
+        expect(JSON.stringify(readback)).not.toContain(`"${field}":`);
+      }
     } finally { clock.mockRestore(); }
   });
 

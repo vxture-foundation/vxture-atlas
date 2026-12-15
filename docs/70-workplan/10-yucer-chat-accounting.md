@@ -1,6 +1,24 @@
 # Yucer nonstream chat accounting
 
-## Current candidate: fixed production acceptance window (2026-12-15)
+## Current correction: usage verification only (2026-12-15)
+
+The owner explicitly corrected scope to usage correctness only. Rate, cost,
+Credit conversion and carry tests were an agent-added scope error and are removed
+from this iteration. They are not pending acceptance conditions. The Platform
+baseline49534681307 was cancelled with zero executed steps and zero queries.
+The previous six-request financial diagnostic is withdrawn and must not run.
+
+The revised candidate has four short-input, single-use usage cases: no inference
+repeat after response loss; actual fallback candidate usage; controlled partial
+usage with unknown dimensions preserved; original-payload/key report recovery.
+Remove both large carry requests and all financial fields from QA readback.
+Expose submitted input/output/cache counts, supplier normalized/raw counts and
+the original token-event receipt only. Platform billing semantics stay internal
+and unchanged; no new Platform change/query is required for product acceptance.
+Production usage evidence and final D05/E05 review remain open.
+
+
+## Withdrawn history: fixed production acceptance window (2026-12-15)
 
 The owner retained all five Yucer production anomaly cases in this iteration.
 For partial usage the owner explicitly accepts a controlled production handoff

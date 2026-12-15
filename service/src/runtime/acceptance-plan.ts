@@ -16,7 +16,7 @@ export const ACCEPTANCE_SCOPE = Object.freeze({
   taskId: "a9ff5773-ba6b-4960-9f9e-b55207a78e52",
 });
 export const ACCEPTANCE_EXPIRES_AT = Date.parse("2026-12-19T08:00:00Z");
-export const ACCEPTANCE_CASES = ["transport-unknown", "fallback", "partial-usage", "receipt-loss", "carry-1", "carry-2"] as const;
+export const ACCEPTANCE_CASES = ["transport-unknown", "fallback", "partial-usage", "receipt-loss"] as const;
 export type AcceptanceCase = (typeof ACCEPTANCE_CASES)[number];
 
 const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -42,11 +42,9 @@ export function acceptanceAllowed(identity: { tenantId: string; workspaceId: str
 
 /** Synthetic technical input only. Byte caps apply before any model request. */
 export function acceptanceInput(value: AcceptanceCase) {
-  const carry = value.startsWith("carry-");
-  const padding = carry ? Array.from({ length: 320 }, (_, i) => sha(`${ACCEPTANCE_PLAN}:${value}:${i}`)).join(" ") : "";
-  const content = `Synthetic AI05 acceptance. No tools or business actions. Reply only AI05-OK.\n${padding}`;
+  const content = "Synthetic AI05 acceptance. No tools or business actions. Reply only AI05-OK.";
   const inputBytes = Buffer.byteLength(content, "utf8");
-  if (inputBytes > 21_000) throw Error("acceptance_input_budget");
+  if (inputBytes > 128) throw Error("acceptance_input_budget");
   return {
     endpointCode: value === "fallback" ? "chat/fast" : "chat/default",
     thinking: "off" as const,

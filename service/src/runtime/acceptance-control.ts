@@ -1,5 +1,5 @@
 /**
- * Expiring faults for six fixed, owner-scoped acceptance requests only.
+ * Expiring faults for four fixed, owner-scoped usage acceptance requests only.
  * @package @atlas/service
  * @layer Domain
  * @category acceptance
@@ -90,6 +90,9 @@ export async function acceptanceReadback(auth: S2sAuthContext | undefined, db: P
       'vendorInput',CASE WHEN jsonb_typeof(r.upstream_usage->'prompt_tokens')='number' THEN r.upstream_usage->'prompt_tokens' ELSE NULL END,
       'vendorOutput',CASE WHEN jsonb_typeof(r.upstream_usage->'completion_tokens')='number' THEN r.upstream_usage->'completion_tokens' ELSE NULL END,
       'vendorTotal',CASE WHEN jsonb_typeof(r.upstream_usage->'total_tokens')='number' THEN r.upstream_usage->'total_tokens' ELSE NULL END,
+      'vendorCacheRead',CASE
+        WHEN jsonb_typeof(r.upstream_usage->'prompt_tokens_details'->'cached_tokens')='number' THEN r.upstream_usage->'prompt_tokens_details'->'cached_tokens'
+        WHEN jsonb_typeof(r.upstream_usage->'prompt_cache_hit_tokens')='number' THEN r.upstream_usage->'prompt_cache_hit_tokens' ELSE NULL END,
       'model',r.model_code,'provider',r.provider_code,'maxTokens',r.max_tokens,
       'startedAt',r.started_at,'createdAt',r.created_at) ORDER BY r.attempt_index,r.created_at)
       FROM (SELECT * FROM reqlog.request_records WHERE task_id=$4 AND request_id=x.logical
@@ -97,8 +100,10 @@ export async function acceptanceReadback(auth: S2sAuthContext | undefined, db: P
     'reports',coalesce((SELECT jsonb_agg(jsonb_build_object(
       'inferenceId',o.inference_id,'meteringRequestId',o.metering_request_id,'attemptIndex',o.attempt_index,
       'payloadHash',o.payload_hash,'attempts',o.attempts,'deliveredAt',o.delivered_at,'createdAt',o.created_at,
-      'tokenEventId',o.receipt->>'tokenEventId','usageEventId',o.receipt->>'usageEventId',
-      'creditsDeducted',CASE WHEN jsonb_typeof(o.receipt->'creditsDeducted')='number' THEN o.receipt->'creditsDeducted' ELSE NULL END)
+      'tokenEventId',o.receipt->>'tokenEventId',
+      'tokens',jsonb_build_object('input',o.payload->'tokens'->>'input','output',o.payload->'tokens'->>'output',
+        'cacheRead',o.payload->'tokens'->>'cacheRead','cacheWrite',o.payload->'tokens'->>'cacheWrite'),
+      'outcome',o.payload->>'outcome')
       ORDER BY o.attempt_index,o.created_at)
       FROM (SELECT * FROM reqlog.yucer_chat_reports WHERE task_id=$4 AND logical_request_id=x.logical
         AND tenant_id=$1::text AND workspace_id=$2::text AND actor_sub=$3 ORDER BY created_at LIMIT 20) o),'[]'::jsonb),
