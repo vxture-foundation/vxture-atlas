@@ -14,6 +14,7 @@ import type { S2sAuthContext } from "./guards/s2s-auth.guard";
 import { metricsRegistry } from "./metrics.registry";
 import { ProviderHttpError, ProviderCapabilityNotImplementedError } from "../providers/base.provider";
 import { UpstreamCallFailure } from "../providers/upstream-failure";
+import { dropFirstAcceptanceReceipt } from "./acceptance-control";
 
 type StoredReport = Omit<TokenReport, "occurredAt"> & { occurredAt: string };
 interface Scope {
@@ -31,6 +32,12 @@ interface PendingReport {
   payload: StoredReport | null;
   receipt: TokenReportOutcome | null;
   delivered_at: Date | null;
+  attempts?: number;
+  task_id?: string;
+  logical_request_id?: string;
+  tenant_id?: string | null;
+  workspace_id?: string;
+  actor_sub?: string;
 }
 const digest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const pending: TokenReportOutcome = { billed: false, notBilledBecause: "failed" };
@@ -136,6 +143,13 @@ export class YucerChatMeteringService implements OnModuleInit, OnModuleDestroy {
   private async deliver(row: PendingReport): Promise<TokenReportOutcome> {
     if (!row.payload) return pending;
     const receipt = await this.send(row.payload);
+    if (tokenReceiptSettled(receipt) && dropFirstAcceptanceReceipt(row)) {
+      // The platform really committed. This single fixed QA attempt loses its
+      // acknowledgement; the ordinary worker must recover the original key.
+      metricsRegistry.incCounter("yucer_chat_acceptance_fault_total", { case: "receipt_loss" });
+      this.logger.warn("AI05 controlled acknowledgement loss; original-key recovery required");
+      return pending;
+    }
     if (tokenReceiptSettled(receipt)) {
       try {
         await this.db.$queryRawUnsafe(`UPDATE reqlog.yucer_chat_reports SET delivered_at=now(),receipt=$3::jsonb

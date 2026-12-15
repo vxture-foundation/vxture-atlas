@@ -6,7 +6,7 @@
  * @author AI-Generated
  * @date 2026-12-14
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "../generated/prisma";
 import type { AtlasPrismaClient } from "../prisma";
@@ -17,6 +17,9 @@ import { YucerChatMeteringService } from "./yucer-chat-metering.service";
 import { ModelRegistryRepository } from "../registry/model-registry.repository";
 import { prisma } from "../prisma";
 import type { RequestLogRecord } from "../reqlog/request-log.types";
+import { CallLifecycleService } from "../lifecycle/call-lifecycle.service";
+import { acceptanceReadback, guardAcceptanceAttempt } from "./acceptance-control";
+import { ACCEPTANCE_SCOPE, acceptanceIdentity, acceptanceInput } from "./acceptance-plan";
 
 const connection = process.env["ATLAS_YUCER_METERING_TEST_DATABASE_URL"];
 describe.skipIf(!connection)("Yucer known-report recovery with actual PostgreSQL", () => {
@@ -41,6 +44,74 @@ describe.skipIf(!connection)("Yucer known-report recovery with actual PostgreSQL
   async function expireLease(inferenceId: string): Promise<void> {
     await admin.$executeRawUnsafe("UPDATE reqlog.yucer_chat_reports SET next_attempt_at=now() WHERE inference_id=$1::uuid", inferenceId);
   }
+
+  it("controlled receipt loss commits once and the real outbox recovers the same payload without another supplier call", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-15T12:00:00Z"));
+    try {
+      const identity = { ...auth, tenantId: ACCEPTANCE_SCOPE.tenantId, workspaceId: ACCEPTANCE_SCOPE.workspaceId, userId: ACCEPTANCE_SCOPE.actorSub };
+      const r = { requestId: acceptanceIdentity("receipt-loss").logicalCallId, taskId: ACCEPTANCE_SCOPE.taskId };
+      const beforeFault = (await acceptanceReadback(identity, db, Date.now())).controlledFaults;
+      const { service, send } = make(); let id = "", supplierCalls = 0;
+      const output = await service.run(r, identity, async () => {
+        supplierCalls++;
+        id = service.metadata(r).inferenceId!;
+        const outcome = await service.report(r, { ...report(), workspaceId: ACCEPTANCE_SCOPE.workspaceId, endUserId: ACCEPTANCE_SCOPE.actorSub });
+        expect(outcome.billed).toBe(false);
+        return "known synthetic answer";
+      });
+      expect(output).toBe("known synthetic answer");
+      const original = send.mock.calls[0]![0];
+      const [before] = await db.$queryRawUnsafe<{ attempts: number; delivered_at: Date | null; payload_hash: string }[]>(
+        "SELECT attempts,delivered_at,payload_hash FROM reqlog.yucer_chat_reports WHERE inference_id=$1::uuid", id);
+      expect(before?.attempts).toBe(1); expect(before?.delivered_at).toBeNull();
+      await expireLease(id);
+      await service.flush();
+      const [after] = await db.$queryRawUnsafe<{ attempts: number; delivered_at: Date | null; payload_hash: string }[]>(
+        "SELECT attempts,delivered_at,payload_hash FROM reqlog.yucer_chat_reports WHERE inference_id=$1::uuid", id);
+      expect(after?.attempts).toBe(2); expect(after?.delivered_at).not.toBeNull();
+      expect(after?.payload_hash).toBe(before?.payload_hash);
+      expect(send).toHaveBeenCalledTimes(2); expect(send.mock.calls[1]![0]).toEqual(original);
+      expect(supplierCalls).toBe(1);
+      const afterFault = (await acceptanceReadback(identity, db, Date.now())).controlledFaults;
+      expect(afterFault.processStartedAt).toBe(beforeFault.processStartedAt);
+      expect(afterFault.receiptLosses).toBe(beforeFault.receiptLosses + 1);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("fixed QA attempts retain a durable tombstone and scoped readback never returns another actor's physical record", async () => {
+    const now = Date.parse("2026-12-15T12:00:00Z");
+    const identity = { ...auth, tenantId: ACCEPTANCE_SCOPE.tenantId, workspaceId: ACCEPTANCE_SCOPE.workspaceId, userId: ACCEPTANCE_SCOPE.actorSub };
+    const { inputBytes: _, ...body } = acceptanceInput("partial-usage");
+    const r = { ...body, tenantId: ACCEPTANCE_SCOPE.tenantId, taskId: ACCEPTANCE_SCOPE.taskId, requestId: acceptanceIdentity("partial-usage").logicalCallId };
+    const lifecycle = new CallLifecycleService(db);
+    const first = lifecycle.identity(identity, r.taskId, r.requestId, randomUUID());
+    await lifecycle.open(first);
+    await guardAcceptanceAttempt(r, identity, first.transportAttemptId, db, now);
+    await lifecycle.event(first, "provider_dispatch", 0, "deepseek-v4-flash", "deepseek");
+    await lifecycle.close(first, "failed");
+    const second = lifecycle.identity(identity, r.taskId, r.requestId, randomUUID());
+    await lifecycle.open(second);
+    await expect(guardAcceptanceAttempt(r, identity, second.transportAttemptId, db, now)).rejects.toThrow();
+    await lifecycle.close(second, "failed");
+    for (const actor of [ACCEPTANCE_SCOPE.actorSub, "another-actor"]) {
+      const inference = randomUUID();
+      const key = createHash("sha256").update(JSON.stringify(["atlas:yucer:chat:1", ACCEPTANCE_SCOPE.tenantId,
+        ACCEPTANCE_SCOPE.workspaceId, actor, r.taskId, r.requestId, inference])).digest("hex");
+      await db.$queryRawUnsafe(`INSERT INTO reqlog.request_records(request_id,tenant_id,workspace_id,product_code,task_id,
+        inference_id,metering_request_id,attempt_index,status,usage_source,input_tokens,upstream_usage)
+        VALUES($1,$2::uuid,$3::uuid,'yucer',$4,$5::uuid,$6,0,'error','partial',7,$7::jsonb) RETURNING id`,
+        r.requestId, ACCEPTANCE_SCOPE.tenantId, ACCEPTANCE_SCOPE.workspaceId, r.taskId, inference, key,
+        JSON.stringify({ prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 }));
+    }
+    const snapshot = await acceptanceReadback(identity, db, now);
+    const partial = snapshot.facts.find(value => (value as { case?: string }).case === "partial-usage") as unknown as {
+      records: { input: string; output: null; total: null; vendorInput: number; vendorOutput: number }[];
+      reports: unknown[]; lifecycles: unknown[] };
+    expect(partial.records).toHaveLength(1);
+    expect(partial.records[0]).toMatchObject({ input: "7", output: null, total: null, vendorInput: 7, vendorOutput: 2 });
+    expect(partial.reports).toHaveLength(0); expect(partial.lifecycles).toHaveLength(2);
+    await expect(acceptanceReadback({ ...identity, userId: "other" }, db, now)).rejects.toThrow();
+  });
 
   it("runs as nonsuperuser atlas_svc and persists only measured payload, no response or prompt", async () => {
     const [role] = await db.$queryRawUnsafe<{ name: string; super: boolean; bypass: boolean }[]>("SELECT current_user::text name,rolsuper super,rolbypassrls bypass FROM pg_roles WHERE rolname=current_user");

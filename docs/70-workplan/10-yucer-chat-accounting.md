@@ -1,5 +1,44 @@
 # Yucer nonstream chat accounting
 
+## Current candidate: fixed production acceptance window (2026-12-15)
+
+The owner retained all five Yucer production anomaly cases in this iteration.
+For partial usage the owner explicitly accepts a controlled production handoff
+failure while retaining the absence of a natural vendor partial-report sample.
+Six fixed logical requests use the original QA actor/tenant/workspace/task only;
+normal OBO authorization remains mandatory. Execution expires at 2026-12-19
+08:00 UTC. Same-owner metadata remains readable after expiry. No new DDL,
+dependency, global routing, operations permission or unrelated capability change.
+
+An ordinary caller-side gateway502 after actual completion must not cause a
+second transport POST. Existing authorized chat/fast supplies the fallback case;
+candidate codes/providers, thinking compatibility, fixed input and output caps
+fail closed before generation. Existing lifecycle tombstones prevent a second
+physical inference for each fixed case. The six logical requests allow at most
+seven provider candidates, each capped at64 output tokens; no background memory
+or tools. A fresh Platform rate/carry baseline precedes the samples.
+
+The partial case preserves the real original vendor receipt and only projects
+its genuinely stated input into a deliberately interrupted normalized handoff.
+Missing normalized dimensions remain NULL, no fabricated complete C3 fact is
+sent, and this is explicitly not a natural provider failure or its invoice.
+Only the first committed receipt of the fixed receipt-loss case is dropped;
+the existing outbox must retry the original payload/key without another model.
+Controlled faults use their own metric and do not mark the supplier unhealthy.
+The fixed same-owner read surface returns bounded metadata and token counts,
+never prompts, answers, credentials, URLs or raw vendor bodies. Physical-key
+derivation excludes another actor's records in the same workspace.
+
+Local checks:1844 ordinary passed/27conditional skipped,15 actual PostgreSQL
+cases including lost-ack recovery and fixed-scope readback; type/guard checks,
+compiled source mounted into the unchanged runtime image, full ordered DDL,
+nonroot/internal health+ready and cleanup passed. This is not the future formal
+release image or completed production acceptance. PR/main gates, exact image,
+owner production approval and all five actual samples remain required. Platform
+has only two proposed read-only files outside its repository, no app release.
+
+## Released baseline
+
 Status: PR160 normally merged as d905218a615f8e5342733a9d2a091f9574b3bdbf,
 released as v0.10.7 on 2026-12-15. It follows the necessity review for Yucer
 AI05-D; the earlier broad all-capability candidate was rejected and stayed local.

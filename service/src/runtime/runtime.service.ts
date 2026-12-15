@@ -1,5 +1,7 @@
 import { YucerChatMeteringService } from "./yucer-chat-metering.service";
 import { completeFailureUsage, failureUsageSource } from "./failed-usage";
+import { acceptanceReadback, controlledAcceptanceCase, controlledPartialUsage, guardAcceptanceAttempt, guardAcceptanceCandidates } from "./acceptance-control";
+import { ACCEPTANCE_SCOPE, acceptanceIdentity, acceptanceInput } from "./acceptance-plan";
 import { LifecycleObservationError } from "../providers/base.provider";
 import { CallLifecycleService, type CallIdentity } from "../lifecycle/call-lifecycle.service";
 import { endUserAttribution } from "./end-user-attribution";
@@ -233,11 +235,33 @@ export class ModelRuntimeService {
     const call = () => this.chatObserved(request, auth, signal, transportAttemptId);
     return this.chatMetering ? this.chatMetering.run(request, auth, call) : call();
   }
+  async acceptancePlan(auth?: S2sAuthContext) {
+    const snapshot = await acceptanceReadback(auth);
+    let ready = false;
+    if (snapshot.active) {
+      // Refuse an incompatible/repointed route before acquiring any QA case.
+      try {
+        for (const value of ["transport-unknown", "fallback"] as const) {
+          const { inputBytes: _, ...input } = acceptanceInput(value);
+          const route = await this.registry.resolveEndpoint(input.endpointCode);
+          const models = await this.resolveCandidateModels(route.modelCode, route.fallbackModelCodes, "off");
+          guardAcceptanceCandidates({ ...input, tenantId: ACCEPTANCE_SCOPE.tenantId, taskId: ACCEPTANCE_SCOPE.taskId,
+            requestId: acceptanceIdentity(value).logicalCallId }, auth, models);
+        }
+        ready = true;
+      } catch { /* Existing facts stay readable; a changed route never grants generation. */ }
+    }
+    return { ...snapshot, ready };
+  }
   private async chatObserved(request: ChatRequest, auth?: S2sAuthContext, signal?: AbortSignal, transportAttemptId?: string): Promise<ChatResponse> {
-    if (!transportAttemptId) return this.chatTracked(request, auth, signal);
+    if (!transportAttemptId) {
+      await guardAcceptanceAttempt(request, auth);
+      return this.chatTracked(request, auth, signal);
+    }
     const identity = this.lifecycle.identity(auth, request.taskId, request.requestId, transportAttemptId);
     await this.lifecycle.open(identity);
     try {
+      await guardAcceptanceAttempt(request, auth, transportAttemptId);
       const response = await this.chatTracked(request, auth, signal, identity);
       await this.knownChatObservation(auth, () => this.lifecycle.close(identity, "succeeded"));
       return response;
@@ -274,6 +298,7 @@ export class ModelRuntimeService {
         ctx,
         "model_runtime_request_failed",
       );
+      guardAcceptanceCandidates(request, auth, models);
       let lastProviderError: ModelRuntimeException | undefined;
 
       for (const [candidateIndex, { model, fallbackAttempt }] of models.entries()) {
@@ -311,6 +336,14 @@ export class ModelRuntimeService {
           if (lifecycle) upstreamRequest.onFetchStarted = () => this.lifecycle.event(lifecycle, "adapter_fetch_started", fallbackAttempt, model.modelCode, model.provider);
           const providerResponse = await provider.chat(upstreamRequest);
           providerCompleted = true;
+
+          if (controlledAcceptanceCase(request, auth) === "partial-usage") {
+            const error = new ModelRuntimeException(502, "INFERENCE_RESULT_UNKNOWN", "AI05 controlled normalized partial-delivery fault; vendor receipt preserved, not a natural vendor failure", { requestId });
+            await this.recordAttemptFailure(ctx, model, fallbackAttempt, { error,
+              latencyMs: Date.now() - startedAt, startedAt, usage: controlledPartialUsage(providerResponse),
+              ...(providerResponse.upstream ? { upstream: providerResponse.upstream } : {}) });
+            throw error;
+          }
 
           if(operation) {
             operationFinalized=true;

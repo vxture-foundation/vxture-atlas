@@ -14,6 +14,7 @@ import {
 
 type LabelDict = Record<string, string>;
 type MetricName =
+  | "yucer_chat_acceptance_fault_total"
   | "yucer_chat_report_failures_total"
   | "yucer_chat_report_records"
   | "operations_outbox_records"
@@ -44,6 +45,7 @@ type MetricDefinition = {
 };
 
 const METRIC_DEFINITIONS: Record<MetricName, MetricDefinition> = {
+  yucer_chat_acceptance_fault_total: { type: "counter", help: "Explicitly controlled faults in the fixed expiring Yucer acceptance plan.", labelNames: ["case"] },
   yucer_chat_report_failures_total: { type: "counter", help: "Yucer chat usage requiring reconciliation.", labelNames: ["reason"] },
   yucer_chat_report_records: { type: "gauge", help: "Undelivered measured Yucer chat reports.", labelNames: ["state"] },
   operations_outbox_records:{type:"gauge",help:"Durable operations records requiring delivery or reconciliation.",labelNames:["state"]},
@@ -288,6 +290,13 @@ export class MetricsRegistry {
 
   getProcessStartedAt(): string {
     return this.processStartedAt.toISOString();
+  }
+
+  /** Only this fixed QA counter is exposed to the same-owner acceptance read. */
+  async acceptanceFaults(): Promise<{ processStartedAt: string; receiptLosses: number }> {
+    const metric = await this.getCounter("yucer_chat_acceptance_fault_total").get();
+    return { processStartedAt: this.getProcessStartedAt(), receiptLosses: metric.values
+      .filter(value => value.labels["case"] === "receipt_loss").reduce((sum, value) => sum + value.value, 0) };
   }
 
   async getInFlightRequests(): Promise<number> {

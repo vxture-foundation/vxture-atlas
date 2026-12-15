@@ -6,6 +6,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { HttpStatus, Logger } from "@nestjs/common";
 
 import { YucerChatMeteringService } from "./yucer-chat-metering.service";
+import { ACCEPTANCE_SCOPE, acceptanceIdentity, acceptanceInput } from "./acceptance-plan";
+import { prisma } from "../prisma";
 import { CallLifecycleService } from "../lifecycle/call-lifecycle.service";
 import { PlatformEntitlementClient } from "../platform/platform-entitlement.client";
 import { ModelRuntimeService } from "./runtime.service";
@@ -672,6 +674,35 @@ describe("ModelRuntimeService runtime flow", () => {
       expect(a.send.mock.calls[0]![0].requestId).toBe("other-logical"); expect(a.db.$queryRawUnsafe).not.toHaveBeenCalled();
       for await (const _event of h.service.chatStream(makeRequest({ modelCode: "primary-model", requestId: "stream-logical" }), auth)) { /* Observe completion. */ }
       expect(a.send.mock.calls[1]![0].requestId).toBe("stream-logical"); expect(a.db.$queryRawUnsafe).not.toHaveBeenCalled();
+    });
+    it("fixed partial-delivery injection preserves the actual vendor receipt, records NULL output and never falls back or charges invented usage", async () => {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-15T12:00:00Z"));
+      const guardQuery = vi.spyOn(prisma, "$queryRawUnsafe").mockResolvedValue([{ other_attempts: 0 }]);
+      try {
+        const a = accounting();
+        const lifecycle = new CallLifecycleService({ $queryRawUnsafe: vi.fn(async (sql: string) =>
+          sql.includes("INSERT INTO") ? [{ transport_attempt_id: "fixture" }] : []) } as never);
+        const model = makeModel({ modelCode: "deepseek-v4-flash", provider: "deepseek", config: { managedKeyAlias: "test-key",
+          wire: { thinking: { off: { thinking: { type: "disabled" } } } } } });
+        const h = makeRuntime({ chatMetering: a.service, lifecycle, registry: {
+          resolveEndpoint: vi.fn().mockResolvedValue({ modelCode: model.modelCode, fallbackModelCodes: [] }),
+          getActiveModel: vi.fn().mockResolvedValue(model),
+        } });
+        h.provider.chat.mockResolvedValue({ content: "synthetic", promptTokens: 7, completionTokens: 2, totalTokens: 9, usageReported: true,
+          upstream: { rawUsage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 } } });
+        const { inputBytes: _, ...body } = acceptanceInput("partial-usage");
+        await expect(h.service.chat({ ...body, tenantId: ACCEPTANCE_SCOPE.tenantId, taskId: ACCEPTANCE_SCOPE.taskId,
+          requestId: acceptanceIdentity("partial-usage").logicalCallId }, { callerProductCode: "yucer", mode: "obo", scope: "tool:atlas",
+          tenantId: ACCEPTANCE_SCOPE.tenantId, workspaceId: ACCEPTANCE_SCOPE.workspaceId, userId: ACCEPTANCE_SCOPE.actorSub }, undefined,
+          "12345678-1234-4123-8123-123456789abc")).rejects.toMatchObject({ code: "INFERENCE_RESULT_UNKNOWN" });
+        expect(h.provider.chat).toHaveBeenCalledTimes(1);
+        expect(h.fallbackProvider.chat).not.toHaveBeenCalled();
+        expect(a.send).not.toHaveBeenCalled();
+        expect(h.requestLog.record).toHaveBeenCalledTimes(1);
+        expect(h.requestLog.record.mock.calls[0]![0]).toMatchObject({ usageSource: "partial", inputTokens: 7,
+          upstreamUsage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 } });
+        expect(h.requestLog.record.mock.calls[0]![0].outputTokens).toBeUndefined();
+      } finally { guardQuery.mockRestore(); clock.mockRestore(); }
     });
   });
 
