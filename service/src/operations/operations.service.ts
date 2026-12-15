@@ -16,6 +16,8 @@ import {OperationsOutboxRepository} from "./operations-outbox.repository";
 import type {OperationsContext,OperationsFact,OperationsReservation} from "./operations.types";
 import {usageFromError,upstreamFromError} from "../providers/upstream-failure";
 import {metricsRegistry} from "../runtime/metrics.registry";
+import { ProviderCapabilityNotImplementedError } from "../providers/base.provider";
+import { localRejectionFact } from "./operations-recovery";
 
 export class OperationsAdmissionError extends Error {
   constructor(readonly failure:unknown){super("Operations admission failed");}
@@ -76,7 +78,17 @@ export class OperationsService implements OnModuleInit,OnModuleDestroy {
       return result;
     } catch(error) {
       if(completed)throw new OperationsAdmissionError(error);
-      await this.finish(reservation,startedAt,"failed",complete(usageFromError(error)),upstreamFromError(error),extras);
+      try {
+        if (error instanceof ProviderCapabilityNotImplementedError) {
+          // This typed refusal is raised before supplier HTTP, unlike 429 or timeout.
+          await this.record(reservation.reservation_id, localRejectionFact(startedAt));
+        } else {
+          await this.finish(reservation,startedAt,"failed",complete(usageFromError(error)),upstreamFromError(error),extras);
+        }
+      } catch (accountingError) {
+        // A lost paid-failure fact must not become another supplier attempt.
+        throw new OperationsAdmissionError(accountingError);
+      }
       throw error;
     }
   }
@@ -94,8 +106,11 @@ export class OperationsService implements OnModuleInit,OnModuleDestroy {
         ...(extras.rerank===undefined?[]:[{metric:"rerank_candidates",amount:String(extras.rerank),unit:"candidate"}]),
         ...(extras.pages===undefined?[]:[{metric:"parse_pages",amount:String(extras.pages),unit:"page"}])],
       provider_request_id:upstream?.upstreamRequestId??null,billing_status:"charged",price_evidence_ref:null};
-    await this.outbox.fact(reservation.reservation_id,fact);
-    await this.deliver(reservation.reservation_id,fact).catch(()=>undefined);
+    await this.record(reservation.reservation_id, fact);
+  }
+  private async record(reservationId: string, fact: OperationsFact): Promise<void> {
+    await this.outbox.fact(reservationId,fact);
+    await this.deliver(reservationId,fact).catch(()=>undefined);
   }
   private async deliver(reservationId:string,fact:OperationsFact):Promise<void> {
     const receipt=await this.client.request<{reservation_id:string;source_event_id:string;fact_recorded:boolean}>(`${reservationId}/settle`,fact,{"idempotency-key":fact.source_event_id});
