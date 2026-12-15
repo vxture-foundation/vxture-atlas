@@ -101,3 +101,14 @@ and the same query was not rerun.
 This does not close real provider retry/fallback/partial, same-payload report
 recovery or chronological carry-threshold evidence. Supplier cancellation ACK/
 usage/cost unknown and AI06 six deferred cases remain unchanged.
+
+## Documentation follow-up CI readiness fix
+
+The documentation PR's first CI run49502524306 passed1,848 tests but failed
+before the separate operations database tests: pg_isready accepted the Docker
+entrypoint's temporary Unix-socket server before the exact database was ready.
+The wait now requires a successful SELECT1 against the final TCP server and
+exact database. A local isolated PG18 negative control observes the old check
+passing during initialization while the new query refuses; the same new query
+passes after initialization. This changes CI readiness only, not production.
+The failed run remains evidence and is not rewritten as passed.
