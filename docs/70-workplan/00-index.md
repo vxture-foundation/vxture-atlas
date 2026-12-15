@@ -6,6 +6,11 @@ deferral in `docs/60-operations/10-tech-debt.md`.
 
 ## AI05-C cancellation observation candidate (2026-12-12)
 
+Latest Yucer AI05-D follow-up: [nonstream chat accounting](10-yucer-chat-accounting.md).
+Only the independently justified Yucer path is in scope. The prior broad
+all-capability candidate is local only and must not be released. The new
+limited candidate still needs exact-source review, original gates and release.
+
 Consumer: Yucer `vxture/vx-agent-yucer`, workplan186. Companion scope in this
 repository is call lifecycle observation only; no platform release or new
 provider probes. Current production staysv0.10.4/a70b4daa.

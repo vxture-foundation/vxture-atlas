@@ -72,6 +72,7 @@ export interface LogSearchResultRow
   outputTokens: number | null;
   totalTokens: number | null;
   error: ErrorLogRecord | null;
+  tokenDelivery?: { state: "pending" | "delivered" | "exhausted" | "unavailable"; receipt: unknown; attempts?: number };
 }
 
 export interface LogSearchResult {
@@ -225,14 +226,31 @@ export class ObservabilityService {
     const errorByRequestId = new Map(errors.map((e) => [e.requestId, e]));
 
     const lastRow = page[page.length - 1];
+    const deliveries = await this.readYucerDeliveries(page);
 
     return {
       items: page.map((row) => ({
         ...toSerializableRow(row),
         error: errorByRequestId.get(row.requestId) ?? null,
+        ...(row.productCode === "yucer" && row.inferenceId
+          ? { tokenDelivery: deliveries.get(`${row.inferenceId}:${row.attemptIndex ?? 0}`) ?? { state: "unavailable" as const, receipt: null } }
+          : {}),
       })),
       nextCursor: hasMore && lastRow ? encodeCursor(lastRow) : null,
     };
+  }
+
+  private async readYucerDeliveries(page: RequestLogRecord[]): Promise<Map<string, NonNullable<LogSearchResultRow["tokenDelivery"]>>> {
+    const result = new Map<string, NonNullable<LogSearchResultRow["tokenDelivery"]>>();
+    if (!page.some(row => row.productCode === "yucer" && row.inferenceId)) return result;
+    try {
+      const rows = await this.repository.yucerChatDeliveries(page);
+      for (const row of rows) result.set(`${row.inferenceId}:${row.attemptIndex}`, {
+        state: row.deliveredAt ? "delivered" : row.attempts >= 8 || row.createdAt.getTime() <= Date.now() - 86400000 ? "exhausted" : "pending",
+        receipt: row.receipt, attempts: row.attempts,
+      });
+    } catch { /* Original log facts remain readable; unavailable is explicit. */ }
+    return result;
   }
 
   async summarize(query: LogSummaryQuery): Promise<LogSummaryResult> {

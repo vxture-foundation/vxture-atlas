@@ -5,6 +5,9 @@ import { upstreamHealth } from "../health/upstream-health";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { HttpStatus, Logger } from "@nestjs/common";
 
+import { YucerChatMeteringService } from "./yucer-chat-metering.service";
+import { CallLifecycleService } from "../lifecycle/call-lifecycle.service";
+import { PlatformEntitlementClient } from "../platform/platform-entitlement.client";
 import { ModelRuntimeService } from "./runtime.service";
 import { ModelCircuitBreakerService } from "./model-circuit-breaker.service";
 import { UpstreamCallFailure } from "../providers/upstream-failure";
@@ -475,6 +478,8 @@ describe("ModelRuntimeService runtime flow", () => {
       registry?: Record<string, unknown>;
       router?: Record<string, unknown>;
       quota?: Record<string, unknown>;
+      chatMetering?: YucerChatMeteringService;
+      lifecycle?: CallLifecycleService;
     } = {},
   ): {
     service: ModelRuntimeService;
@@ -597,6 +602,9 @@ describe("ModelRuntimeService runtime flow", () => {
         entitlements as never,
         circuitBreaker,
         rateLimiter,
+        undefined,
+        overrides.lifecycle,
+        overrides.chatMetering,
       ),
       provider,
       fallbackProvider,
@@ -605,6 +613,67 @@ describe("ModelRuntimeService runtime flow", () => {
       rateLimiter,
     };
   }
+
+  describe("Yucer nonstream measured-report delivery", () => {
+    const auth = { mode: "obo" as const, scope: "tool:atlas", callerProductCode: "yucer", tenantId: "2a4271d4-ac9a-4fa6-b479-4f71d8e996e8", workspaceId: "workspace", userId: "alice" };
+    function accounting() {
+      const platform = new PlatformEntitlementClient();
+      const send = vi.spyOn(platform, "reportTokens").mockResolvedValue({ billed: true, tokenEventId: "raw", creditsDeducted: 0 });
+      const db = { $queryRawUnsafe: vi.fn().mockRejectedValue(new Error("isolated local queue unavailable")) };
+      return { service: new YucerChatMeteringService(platform, db as never), send, db };
+    }
+    it("retains a known answer when auxiliary usage persistence fails", async () => {
+      const a = accounting(), h = makeRuntime({ chatMetering: a.service });
+      const result = await h.service.chat(makeRequest({ modelCode: "primary-model", requestId: "logical" }), auth);
+      expect(result.message.content).toBe("primary response");
+      expect(h.provider.chat).toHaveBeenCalledTimes(1); expect(h.fallbackProvider.chat).not.toHaveBeenCalled();
+      expect(a.send).toHaveBeenCalledTimes(1); expect(h.entitlements.reportTokens).not.toHaveBeenCalled();
+      expect(h.requestLog.record.mock.calls[0]?.[0]).toMatchObject({ status: "success", meteringRequestId: a.send.mock.calls[0]![0].requestId });
+    });
+    it.each(["close", "provider_returned"])("delivers the known answer if only lifecycle %s acknowledgement fails", async failedPhase => {
+      const a = accounting();
+      const lifecycle = new CallLifecycleService({ $queryRawUnsafe: vi.fn(async (sql: string, ...values: unknown[]) => {
+        if (failedPhase === "close" && sql.includes("finished_at=now()") || failedPhase === "provider_returned" && sql.includes("events=") && String(values[7]).includes("provider_returned")) throw new Error("completion metadata unavailable");
+        if (sql.includes("INSERT INTO reqlog.call_lifecycle")) return [{ transport_attempt_id: "fixture" }];
+        return [];
+      }) } as never);
+      const h = makeRuntime({ chatMetering: a.service, lifecycle });
+      const result = await h.service.chat(makeRequest({ modelCode: "primary-model", requestId: "a".repeat(64) }), auth, undefined, "12345678-1234-4123-8123-123456789abc");
+      expect(result.message.content).toBe("primary response");
+      expect(h.provider.chat).toHaveBeenCalledTimes(1); expect(h.fallbackProvider.chat).not.toHaveBeenCalled();
+    });
+    it("reports complete failed facts and fallback served facts under one physical invocation and distinct candidates", async () => {
+      const a = accounting(), h = makeRuntime({ chatMetering: a.service });
+      h.provider.chat.mockRejectedValue(new UpstreamCallFailure("measured failure", { promptTokens: 10, completionTokens: 3, totalTokens: 13, cachedInputTokens: 2 }));
+      const result = await h.service.chat(makeRequest({ modelCode: "primary-model", requestId: "logical" }), auth);
+      expect(result.message.content).toBe("fallback response"); expect(a.send).toHaveBeenCalledTimes(2);
+      expect(a.send.mock.calls[0]![0]).toMatchObject({ attemptIndex: 0, outcome: "failed", tokens: { input: 8, output: 3, cacheRead: 2, cacheWrite: 0 } });
+      expect(a.send.mock.calls[1]![0]).toMatchObject({ attemptIndex: 1 });
+      expect(a.send.mock.calls[0]![0].requestId).toBe(a.send.mock.calls[1]![0].requestId);
+      expect(a.send.mock.calls[0]![0].requestId).not.toBe("logical");
+      expect(h.requestLog.record.mock.calls[0]?.[0]).toMatchObject({ usageSource: "reported", inputTokens: 10, outputTokens: 3 });
+    });
+    it("keeps partial failed usage NULL rather than reporting invented dimensions", async () => {
+      const a = accounting(), h = makeRuntime({ chatMetering: a.service });
+      h.provider.chat.mockRejectedValue(new UpstreamCallFailure("partial failure", { promptTokens: 7 }));
+      await h.service.chat(makeRequest({ modelCode: "primary-model" }), auth);
+      expect(a.send).toHaveBeenCalledTimes(1); expect(a.send.mock.calls[0]![0].attemptIndex).toBe(1);
+      const row = h.requestLog.record.mock.calls[0]![0]; expect(row.usageSource).toBe("partial"); expect(row.outputTokens).toBeUndefined();
+    });
+    it("does not dispatch fallback after an ambiguous supplier transport outcome", async () => {
+      const a = accounting(), h = makeRuntime({ chatMetering: a.service });
+      h.provider.chat.mockRejectedValue(new TypeError("fetch failed after supplier accepted"));
+      await expect(h.service.chat(makeRequest({ modelCode: "primary-model" }), auth)).rejects.toMatchObject({ code: "INFERENCE_RESULT_UNKNOWN" });
+      expect(h.provider.chat).toHaveBeenCalledTimes(1); expect(h.fallbackProvider.chat).not.toHaveBeenCalled(); expect(a.send).not.toHaveBeenCalled();
+    });
+    it("leaves streaming and other product reports on their original path", async () => {
+      const a = accounting(), h = makeRuntime({ chatMetering: a.service });
+      await h.service.chat(makeRequest({ modelCode: "primary-model", requestId: "other-logical" }), { ...auth, callerProductCode: "other" });
+      expect(a.send.mock.calls[0]![0].requestId).toBe("other-logical"); expect(a.db.$queryRawUnsafe).not.toHaveBeenCalled();
+      for await (const _event of h.service.chatStream(makeRequest({ modelCode: "primary-model", requestId: "stream-logical" }), auth)) { /* Observe completion. */ }
+      expect(a.send.mock.calls[1]![0].requestId).toBe("stream-logical"); expect(a.db.$queryRawUnsafe).not.toHaveBeenCalled();
+    });
+  });
 
   describe("completed stream health", () => {
     beforeEach(() => upstreamHealth.resetForTests());

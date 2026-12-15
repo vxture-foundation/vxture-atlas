@@ -1,3 +1,5 @@
+import { YucerChatMeteringService } from "./yucer-chat-metering.service";
+import { completeFailureUsage, failureUsageSource } from "./failed-usage";
 import { LifecycleObservationError } from "../providers/base.provider";
 import { CallLifecycleService, type CallIdentity } from "../lifecycle/call-lifecycle.service";
 import { endUserAttribution } from "./end-user-attribution";
@@ -219,6 +221,7 @@ export class ModelRuntimeService {
     @Optional() @Inject(OperationsService)
     private readonly operations: OperationsService = new OperationsService(),
     @Optional() @Inject(CallLifecycleService) private readonly lifecycle: CallLifecycleService = new CallLifecycleService(),
+    @Inject(YucerChatMeteringService) private readonly chatMetering?: YucerChatMeteringService,
   ) {}
 
   private readonly resolveManagedKey = (
@@ -227,17 +230,28 @@ export class ModelRuntimeService {
   ): Promise<string | null> => this.providerKeys.resolveKey(providerCode, keyAlias);
 
   async chat(request: ChatRequest, auth?: S2sAuthContext, signal?: AbortSignal, transportAttemptId?: string): Promise<ChatResponse> {
+    const call = () => this.chatObserved(request, auth, signal, transportAttemptId);
+    return this.chatMetering ? this.chatMetering.run(request, auth, call) : call();
+  }
+  private async chatObserved(request: ChatRequest, auth?: S2sAuthContext, signal?: AbortSignal, transportAttemptId?: string): Promise<ChatResponse> {
     if (!transportAttemptId) return this.chatTracked(request, auth, signal);
     const identity = this.lifecycle.identity(auth, request.taskId, request.requestId, transportAttemptId);
     await this.lifecycle.open(identity);
     try {
       const response = await this.chatTracked(request, auth, signal, identity);
-      await this.lifecycle.close(identity, "succeeded");
+      await this.knownChatObservation(auth, () => this.lifecycle.close(identity, "succeeded"));
       return response;
     } catch (error) {
       if (signal?.aborted) await this.lifecycle.event(identity, "aborted");
       await this.lifecycle.close(identity, signal?.aborted ? "aborted" : "failed");
       throw error;
+    }
+  }
+  private async knownChatObservation(auth: S2sAuthContext | undefined, write: () => Promise<void>): Promise<void> {
+    try { await write(); }
+    catch (error) {
+      if (auth?.callerProductCode !== "yucer") throw error;
+      this.logger.error("Known Yucer chat answer retained; lifecycle completion requires reconciliation");
     }
   }
   /** Same-owner metadata read, with no operator-token or service-mode widening. */
@@ -336,7 +350,7 @@ export class ModelRuntimeService {
             { latencyMs, totalTokens: providerResponse.totalTokens },
           );
 
-          if (lifecycle) await this.lifecycle.event(lifecycle, "provider_returned", fallbackAttempt, model.modelCode, model.provider);
+          if (lifecycle) await this.knownChatObservation(auth, () => this.lifecycle.event(lifecycle, "provider_returned", fallbackAttempt, model.modelCode, model.provider));
           return {
             id: requestId,
             modelCode: model.modelCode,
@@ -402,6 +416,11 @@ export class ModelRuntimeService {
               ...(upstream !== undefined ? { upstream } : {}),
             });
             throw cancelled;
+          }
+          if (upstreamStarted && this.chatMetering?.unknownSupplierOutcome(request, error)) {
+            const unknown = new ModelRuntimeException(409, "INFERENCE_RESULT_UNKNOWN", "Supplier outcome is unknown; read the original task before explicitly continuing", { requestId });
+            await this.recordAttemptFailure(ctx, model, fallbackAttempt, { error: unknown, latencyMs: Date.now() - startedAt, startedAt });
+            throw unknown;
           }
           lastProviderError = preferReported(
             lastProviderError,
@@ -1736,9 +1755,22 @@ export class ModelRuntimeService {
   ): Promise<void> {
     const applicationScope = resolveApplicationScope(request);
     const errorCode = readRuntimeErrorCode(error);
+    const measured = completeFailureUsage(usage);
+    const identified = this.chatMetering?.metadata(request);
+    if (identified?.inferenceId && measured && measured.totalTokens > 0 && auth?.workspaceId) {
+      await this.chatMetering!.report(request, {
+        workspaceId: auth.workspaceId, callerProductCode: auth.callerProductCode,
+        ...endUserAttribution(auth), requestId, attemptIndex: attemptIndex ?? 0,
+        outcome: "failed", occurredAt: facts.startedAt ?? new Date(),
+        ...(modelCode ? { modelCode } : {}), ...(providerCode ? { providerCode } : {}),
+        tokens: splitUsage(measured),
+        ...(measured.reasoningTokens === undefined ? {} : { reasoningTokens: measured.reasoningTokens }),
+      });
+    }
 
     await this.requestLog.record({
       requestId,
+      ...this.chatMetering?.metadata(request),
       ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
       // `reqlog.request_records.status` is CHECK-constrained to
       // success|error|timeout. Nothing in this service distinguishes a timeout
@@ -1766,7 +1798,7 @@ export class ModelRuntimeService {
       // reached a provider (a gate refusal passes none), so it decides whether
       // "did the upstream report usage" is a question this row can answer.
       ...(latencyMs !== undefined
-        ? { usageSource: usage !== undefined ? "reported" : "absent" }
+        ? { usageSource: identified?.inferenceId ? failureUsageSource(usage) : usage !== undefined ? "reported" : "absent" }
         : {}),
       ...upstreamColumns(upstream, undefined),
       // Usage-record batch 2.
@@ -1804,6 +1836,10 @@ export class ModelRuntimeService {
    * written as 0, or unmetered traffic becomes indistinguishable from free
    * traffic - and neither calls consume (there is no realized amount).
    */
+  private async reportChatTokens(request: ChatRequest, report: Parameters<PlatformEntitlementClient["reportTokens"]>[0]): Promise<TokenReportOutcome> {
+    return this.chatMetering ? this.chatMetering.report(request, report) : this.entitlements.reportTokens(report);
+  }
+
   private async recordUsage(
     model: AiModelRecord,
     request: ChatRequest,
@@ -1836,7 +1872,7 @@ export class ModelRuntimeService {
     // had refused since atlas left its catalog (TD-056).
     const consumed: TokenReportOutcome =
       auth?.workspaceId && reported && usage.totalTokens > 0
-        ? await this.entitlements.reportTokens({
+        ? await this.reportChatTokens(request, {
             workspaceId: auth.workspaceId,
             callerProductCode: auth.callerProductCode,
             ...endUserAttribution(auth),
@@ -1874,6 +1910,7 @@ export class ModelRuntimeService {
     // Atlas's own per-request history.
     await this.requestLog.record({
       requestId,
+      ...this.chatMetering?.metadata(request),
       ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
       status: "success",
       ...callerDimensions(request, applicationScope, auth),

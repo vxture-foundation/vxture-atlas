@@ -26,3 +26,6 @@ GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA audit TO atlas_svc;
 -- place (column-locked in 98); events are append-only.
 GRANT USAGE ON SCHEMA health TO atlas_svc;
 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA health TO atlas_svc;
+
+-- Known Yucer chat usage only.
+GRANT SELECT,INSERT ON reqlog.yucer_chat_reports TO atlas_svc;

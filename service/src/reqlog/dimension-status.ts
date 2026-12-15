@@ -90,6 +90,8 @@ const CHAT: readonly Capability[] = ["chat"];
  */
 export const DIMENSIONS: Readonly<Record<string, Dimension>> = {
   // --- attribution -----------------------------------------------------------
+  inferenceId: { rule: () => "not_integrated" },
+  meteringRequestId: { rule: () => "not_integrated" },
   taskId: { rule: caller },
   // A non-UUID tenant is dropped to NULL by the writer; it passes that in as
   // capture_failed explicitly. Otherwise the caller simply sent none.
